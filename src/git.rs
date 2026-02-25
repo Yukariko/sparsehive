@@ -119,7 +119,7 @@ impl Git {
             ))?;
         let version_str = String::from_utf8(output.stdout)?;
         // Parse "git version X.Y.Z"
-        let parts: Vec<&str> = version_str.trim().split_whitespace().collect();
+        let parts: Vec<&str> = version_str.split_whitespace().collect();
         if parts.len() < 3 {
             bail!("git 버전을 파싱할 수 없습니다: {version_str}");
         }
