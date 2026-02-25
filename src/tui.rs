@@ -26,6 +26,13 @@ enum CheckState {
     Partial,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FileOrigin {
+    Tracked,
+    Untracked,
+    Ignored,
+}
+
 /// A node stored in a flat arena (Vec<TreeNode>).
 /// `children` holds indices into the arena.
 #[derive(Debug, Clone)]
@@ -37,6 +44,7 @@ struct TreeNode {
     parent: Option<usize>,
     expanded: bool,
     selected: CheckState,
+    origin: FileOrigin,
 }
 
 /// One visible row in the TUI list.
@@ -48,6 +56,7 @@ struct FlatItem {
     is_dir: bool,
     expanded: bool,
     selected: CheckState,
+    origin: FileOrigin,
 }
 
 struct App {
@@ -67,7 +76,7 @@ struct App {
 // Tree building
 // ---------------------------------------------------------------------------
 
-fn build_tree(paths: &[String]) -> (Vec<TreeNode>, usize) {
+fn build_tree(paths: &[(String, FileOrigin)]) -> (Vec<TreeNode>, usize) {
     let mut arena: Vec<TreeNode> = Vec::new();
 
     // Root node
@@ -80,9 +89,10 @@ fn build_tree(paths: &[String]) -> (Vec<TreeNode>, usize) {
         parent: None,
         expanded: true,
         selected: CheckState::Unchecked,
+        origin: FileOrigin::Tracked,
     });
 
-    for file_path in paths {
+    for (file_path, origin) in paths {
         let parts: Vec<&str> = file_path.split('/').collect();
         let mut current = root_idx;
 
@@ -112,6 +122,7 @@ fn build_tree(paths: &[String]) -> (Vec<TreeNode>, usize) {
                     parent: Some(current),
                     expanded: false,
                     selected: CheckState::Unchecked,
+                    origin: if is_last { *origin } else { FileOrigin::Tracked },
                 });
                 arena[current].children.push(idx);
                 current = idx;
@@ -174,6 +185,29 @@ fn mark_current_patterns(arena: &mut Vec<TreeNode>, root: usize, patterns: &[Str
     mark_leaves(arena, root, &compiled);
 
     // Propagate up from leaves to update directory states
+    propagate_check_state(arena, root);
+}
+
+/// 기존 symlink에 해당하는 노드를 Checked로 마킹한다.
+fn mark_symlinked_files(arena: &mut Vec<TreeNode>, root: usize, symlink_paths: &[String]) {
+    if symlink_paths.is_empty() {
+        return;
+    }
+    let path_set: std::collections::HashSet<&str> =
+        symlink_paths.iter().map(|s| s.as_str()).collect();
+
+    for i in 0..arena.len() {
+        if i == root {
+            continue;
+        }
+        if arena[i].children.is_empty()
+            && (arena[i].origin == FileOrigin::Untracked || arena[i].origin == FileOrigin::Ignored)
+            && path_set.contains(arena[i].path.as_str())
+        {
+            arena[i].selected = CheckState::Checked;
+        }
+    }
+
     propagate_check_state(arena, root);
 }
 
@@ -286,6 +320,7 @@ fn flatten_node(arena: &[TreeNode], idx: usize, depth: usize, items: &mut Vec<Fl
         is_dir: node.is_dir,
         expanded: node.expanded,
         selected: node.selected,
+        origin: node.origin,
     });
 
     if node.is_dir && node.expanded {
@@ -313,6 +348,7 @@ fn flatten_node_filtered(
         is_dir: node.is_dir,
         expanded: true, // Always show expanded in search
         selected: node.selected,
+        origin: node.origin,
     });
 
     if node.is_dir {
@@ -352,18 +388,28 @@ fn set_recursive(arena: &mut Vec<TreeNode>, idx: usize, state: CheckState) {
 // Collect patterns for sparse-checkout
 // ---------------------------------------------------------------------------
 
-fn collect_patterns(arena: &[TreeNode], root: usize) -> Vec<String> {
+/// 선택된 노드를 sparse-checkout 패턴과 symlink 경로로 분리한다.
+fn collect_patterns_and_symlinks(
+    arena: &[TreeNode],
+    root: usize,
+) -> (Vec<String>, Vec<String>) {
     let mut patterns = Vec::new();
-    collect_patterns_inner(arena, root, &mut patterns);
+    let mut symlink_paths = Vec::new();
+    collect_inner(arena, root, &mut patterns, &mut symlink_paths);
 
     if patterns.is_empty() {
         patterns.push("!/*".to_string());
     }
 
-    patterns
+    (patterns, symlink_paths)
 }
 
-fn collect_patterns_inner(arena: &[TreeNode], idx: usize, patterns: &mut Vec<String>) {
+fn collect_inner(
+    arena: &[TreeNode],
+    idx: usize,
+    patterns: &mut Vec<String>,
+    symlink_paths: &mut Vec<String>,
+) {
     let node = &arena[idx];
 
     if node.selected == CheckState::Unchecked {
@@ -371,21 +417,67 @@ fn collect_patterns_inner(arena: &[TreeNode], idx: usize, patterns: &mut Vec<Str
     }
 
     if node.is_dir && node.selected == CheckState::Checked && !node.path.is_empty() {
-        // Entire directory selected: emit dir pattern
-        patterns.push(format!("{}/", node.path));
+        collect_dir_leaves(arena, idx, patterns, symlink_paths);
         return;
     }
 
-    // For Partial or root: recurse into children
     let children = &node.children;
     if children.is_empty() {
-        // Leaf file that is Checked
         if node.selected == CheckState::Checked {
-            patterns.push(node.path.clone());
+            match node.origin {
+                FileOrigin::Tracked => patterns.push(node.path.clone()),
+                FileOrigin::Untracked | FileOrigin::Ignored => {
+                    symlink_paths.push(node.path.clone());
+                }
+            }
         }
     } else {
         for &child in children {
-            collect_patterns_inner(arena, child, patterns);
+            collect_inner(arena, child, patterns, symlink_paths);
+        }
+    }
+}
+
+fn collect_dir_leaves(
+    arena: &[TreeNode],
+    idx: usize,
+    patterns: &mut Vec<String>,
+    symlink_paths: &mut Vec<String>,
+) {
+    let has_non_tracked = has_non_tracked_leaves(arena, idx);
+
+    if !has_non_tracked {
+        patterns.push(format!("{}/", arena[idx].path));
+    } else {
+        collect_leaves_individually(arena, idx, patterns, symlink_paths);
+    }
+}
+
+fn has_non_tracked_leaves(arena: &[TreeNode], idx: usize) -> bool {
+    let node = &arena[idx];
+    if node.children.is_empty() {
+        return node.origin != FileOrigin::Tracked;
+    }
+    node.children.iter().any(|&c| has_non_tracked_leaves(arena, c))
+}
+
+fn collect_leaves_individually(
+    arena: &[TreeNode],
+    idx: usize,
+    patterns: &mut Vec<String>,
+    symlink_paths: &mut Vec<String>,
+) {
+    let node = &arena[idx];
+    if node.children.is_empty() {
+        match node.origin {
+            FileOrigin::Tracked => patterns.push(node.path.clone()),
+            FileOrigin::Untracked | FileOrigin::Ignored => {
+                symlink_paths.push(node.path.clone());
+            }
+        }
+    } else {
+        for &child in &node.children {
+            collect_leaves_individually(arena, child, patterns, symlink_paths);
         }
     }
 }
@@ -458,7 +550,11 @@ fn ui(frame: &mut Frame, app: &App) {
             let display_name = if item.is_dir {
                 format!("{}/", item.name)
             } else {
-                item.name.clone()
+                match item.origin {
+                    FileOrigin::Tracked => item.name.clone(),
+                    FileOrigin::Untracked => format!("{} [U]", item.name),
+                    FileOrigin::Ignored => format!("{} [I]", item.name),
+                }
             };
 
             let text = format!("{}{}{} {}", indent, arrow, check, display_name);
@@ -471,7 +567,11 @@ fn ui(frame: &mut Frame, app: &App) {
             } else if item.is_dir {
                 Style::default().fg(Color::Blue)
             } else {
-                Style::default()
+                match item.origin {
+                    FileOrigin::Tracked => Style::default(),
+                    FileOrigin::Untracked => Style::default().fg(Color::Yellow),
+                    FileOrigin::Ignored => Style::default().fg(Color::DarkGray),
+                }
             };
 
             ListItem::new(Line::from(Span::styled(text, style)))
@@ -653,19 +753,46 @@ fn refresh_flat_list(app: &mut App) {
 pub fn select(session_id: &str) -> Result<()> {
     let (git, _repo_name, session) = crate::session::get_active_session(session_id)?;
 
-    // Get all files from the repo
-    let all_files = git.ls_tree("HEAD")?;
+    // 1. 세 가지 파일 목록 수집
+    let tracked = git.ls_tree("HEAD")?;
+    let untracked = git.ls_untracked()?;
+    let ignored = git.ls_ignored()?;
+
+    // 2. origin 태깅 및 중복 제거하여 병합
+    let mut all_files: Vec<(String, FileOrigin)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for f in tracked {
+        if seen.insert(f.clone()) {
+            all_files.push((f, FileOrigin::Tracked));
+        }
+    }
+    for f in untracked {
+        if seen.insert(f.clone()) {
+            all_files.push((f, FileOrigin::Untracked));
+        }
+    }
+    for f in ignored {
+        if seen.insert(f.clone()) {
+            all_files.push((f, FileOrigin::Ignored));
+        }
+    }
+
     if all_files.is_empty() {
         println!("저장소에 파일이 없습니다.");
         return Ok(());
     }
 
-    // Build tree
+    // 3. 트리 구축
     let (mut arena, root) = build_tree(&all_files);
 
-    // Get current patterns and mark
+    // 4. 기존 sparse-checkout 패턴으로 tracked 파일 마킹
     let current_patterns = git.sparse_checkout_list(&session.session_dir).unwrap_or_default();
     mark_current_patterns(&mut arena, root, &current_patterns);
+
+    // 5. 기존 symlink로 untracked/ignored 파일 마킹
+    let existing_symlinks = crate::symlink::find_symlinks(&session.session_dir)?;
+    mark_symlinked_files(&mut arena, root, &existing_symlinks);
 
     // Expand root's direct children (top-level dirs) for better initial view
     for &child in &arena[root].children.clone() {
@@ -705,15 +832,37 @@ pub fn select(session_id: &str) -> Result<()> {
 
     // Apply if user confirmed
     if app.should_apply {
-        let patterns = collect_patterns(&app.arena, app.root);
+        let (patterns, symlink_paths) = collect_patterns_and_symlinks(&app.arena, app.root);
+
+        // 1. tracked 파일: sparse-checkout 적용
         git.sparse_checkout_set(&session.session_dir, &patterns)?;
 
-        println!("sparse-checkout \u{c801}\u{c6a9} \u{c644}\u{b8cc} ({}\u{ac1c} \u{d328}\u{d134}):", patterns.len());
+        // 2. untracked/ignored 파일: symlink 생성
+        crate::symlink::create_symlinks(
+            &session.repo_path,
+            &session.session_dir,
+            &symlink_paths,
+        )?;
+
+        // 3. 선택 해제된 symlink 제거
+        crate::symlink::remove_stale_symlinks(
+            &session.session_dir,
+            &symlink_paths,
+        )?;
+
+        // 결과 출력
+        let total = patterns.iter().filter(|p| p.as_str() != "!/*").count() + symlink_paths.len();
+        println!("적용 완료 ({total}개 항목):");
         for p in &patterns {
-            println!("  {p}");
+            if p != "!/*" {
+                println!("  {p}");
+            }
+        }
+        for p in &symlink_paths {
+            println!("  {p} [symlink]");
         }
     } else {
-        println!("\u{ce58}\u{c18c}\u{b418}\u{c5c8}\u{c2b5}\u{b2c8}\u{b2e4}.");
+        println!("취소되었습니다.");
     }
 
     Ok(())

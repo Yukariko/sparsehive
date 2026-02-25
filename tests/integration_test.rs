@@ -59,6 +59,45 @@ impl TestEnv {
         cmd.env("XDG_DATA_HOME", self.data_dir.path());
         cmd
     }
+
+    /// untracked 파일 생성 (git add 하지 않음)
+    fn create_untracked_file(&self, rel_path: &str, content: &str) {
+        let full_path = self.repo_dir.path().join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(full_path, content).unwrap();
+    }
+
+    /// ignored 파일 생성 (.gitignore에 추가 + 파일 생성)
+    fn create_ignored_file(&self, rel_path: &str, content: &str) {
+        let gitignore = self.repo_dir.path().join(".gitignore");
+        let mut ignore_content = fs::read_to_string(&gitignore).unwrap_or_default();
+        ignore_content.push_str(&format!("{}\n", rel_path));
+        fs::write(&gitignore, &ignore_content).unwrap();
+
+        process::Command::new("git")
+            .args(["add", ".gitignore"])
+            .current_dir(self.repo_dir.path())
+            .output()
+            .unwrap();
+        process::Command::new("git")
+            .args(["commit", "-m", "update gitignore"])
+            .current_dir(self.repo_dir.path())
+            .output()
+            .unwrap();
+
+        self.create_untracked_file(rel_path, content);
+    }
+}
+
+fn get_session_dir(env: &TestEnv, session_id: &str) -> std::path::PathBuf {
+    let output = env.cmd()
+        .args(["info", session_id, "--json"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    std::path::PathBuf::from(json["session_dir"].as_str().unwrap())
 }
 
 #[test]
@@ -264,4 +303,155 @@ fn test_auto_generated_session_id() {
     assert!(stdout.contains("세션 생성 완료:"));
     // Verify the auto-generated session appears in list
     env.cmd().args(["list"]).assert().success();
+}
+
+#[test]
+fn test_add_untracked_file_creates_symlink() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "symlink-test"])
+        .assert()
+        .success();
+
+    env.create_untracked_file("notes.txt", "hello");
+
+    env.cmd()
+        .args(["add", "symlink-test", "notes.txt"])
+        .assert()
+        .success()
+        .stdout(contains("노출 목록에 추가 완료"));
+
+    let session_dir = get_session_dir(&env, "symlink-test");
+    let symlink_path = session_dir.join("notes.txt");
+    assert!(symlink_path.symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn test_remove_symlinked_file() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "rm-symlink"])
+        .assert()
+        .success();
+
+    env.create_untracked_file("temp.txt", "temp");
+    env.cmd()
+        .args(["add", "rm-symlink", "temp.txt"])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args(["remove", "rm-symlink", "temp.txt"])
+        .assert()
+        .success()
+        .stdout(contains("노출 목록에서 제거 완료"));
+
+    let session_dir = get_session_dir(&env, "rm-symlink");
+    assert!(!session_dir.join("temp.txt").exists());
+}
+
+#[test]
+fn test_destroy_cleans_symlinks() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "destroy-sym"])
+        .assert()
+        .success();
+
+    env.create_untracked_file("extra.txt", "extra");
+    env.cmd()
+        .args(["add", "destroy-sym", "extra.txt"])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args(["destroy", "destroy-sym", "--force"])
+        .assert()
+        .success();
+
+    env.cmd()
+        .args(["info", "destroy-sym"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn test_add_mixed_tracked_and_untracked() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "mixed-test"])
+        .assert()
+        .success();
+
+    env.create_untracked_file("scratch.txt", "scratch");
+
+    env.cmd()
+        .args(["add", "mixed-test", "src/main.rs", "scratch.txt"])
+        .assert()
+        .success();
+
+    let session_dir = get_session_dir(&env, "mixed-test");
+    assert!(session_dir.join("src/main.rs").exists());
+    assert!(session_dir.join("scratch.txt").symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn test_add_ignored_file_creates_symlink() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "ignored-test"])
+        .assert()
+        .success();
+
+    env.create_ignored_file("build.log", "build output");
+
+    env.cmd()
+        .args(["add", "ignored-test", "build.log"])
+        .assert()
+        .success()
+        .stdout(contains("노출 목록에 추가 완료"));
+
+    let session_dir = get_session_dir(&env, "ignored-test");
+    let symlink_path = session_dir.join("build.log");
+    assert!(symlink_path.symlink_metadata().unwrap().file_type().is_symlink());
+    // symlink가 원본 내용을 가리키는지 확인
+    assert_eq!(fs::read_to_string(&symlink_path).unwrap(), "build output");
+}
+
+#[test]
+fn test_apply_mixed_tracked_and_untracked_file() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "apply-mix"])
+        .assert()
+        .success();
+
+    env.create_untracked_file("notes.txt", "notes");
+
+    let list_file = env.repo_dir.path().join("mixed.txt");
+    fs::write(&list_file, "src/\nnotes.txt\n").unwrap();
+
+    env.cmd()
+        .args(["apply", "apply-mix", "--file", list_file.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let session_dir = get_session_dir(&env, "apply-mix");
+    assert!(session_dir.join("src/main.rs").exists());
+    assert!(session_dir.join("notes.txt").symlink_metadata().unwrap().file_type().is_symlink());
+}
+
+#[test]
+fn test_add_path_traversal_rejected() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "traversal-test"])
+        .assert()
+        .success();
+
+    // path traversal 시도는 거부되어야 함
+    env.cmd()
+        .args(["add", "traversal-test", "../../../etc/passwd"])
+        .assert()
+        .failure();
 }

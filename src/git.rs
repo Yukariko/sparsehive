@@ -178,6 +178,18 @@ impl Git {
         Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
     }
 
+    /// 원본 저장소에서 untracked 파일 목록 반환 (gitignore에 해당하지 않는 것만)
+    pub fn ls_untracked(&self) -> Result<Vec<String>> {
+        let output = self.run(&["ls-files", "--others", "--exclude-standard"])?;
+        Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
+    }
+
+    /// 원본 저장소에서 .gitignore에 의해 무시된 파일 목록 반환
+    pub fn ls_ignored(&self) -> Result<Vec<String>> {
+        let output = self.run(&["ls-files", "--others", "--ignored", "--exclude-standard"])?;
+        Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
+    }
+
     fn run(&self, args: &[&str]) -> Result<String> {
         Self::run_at(&self.repo_path, args)
     }

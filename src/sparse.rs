@@ -7,23 +7,43 @@ use crate::session;
 pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
-    // 현재 패턴 가져오기
-    let mut patterns = git.sparse_checkout_list(&sess.session_dir)?;
+    // 파일 origin 분류를 위한 tracked 파일 목록
+    let tracked_files: std::collections::HashSet<String> =
+        git.ls_tree("HEAD")?.into_iter().collect();
 
-    // 빈 상태 패턴 제거
-    patterns.retain(|p| p != "!/*");
+    // 입력 경로를 tracked / non-tracked로 분류
+    let mut tracked_paths = Vec::new();
+    let mut symlink_paths = Vec::new();
 
-    // 새 패턴 추가 (중복 제거)
     for p in paths {
-        if !patterns.contains(p) {
-            patterns.push(p.clone());
+        if p.ends_with('/') || tracked_files.contains(p) {
+            tracked_paths.push(p.clone());
+        } else {
+            symlink_paths.push(p.clone());
         }
     }
 
-    // 패턴 재적용 전 안전 확인
-    check_untracked_safety(&git, &sess, &patterns)?;
+    // tracked 패턴 추가 (기존 로직)
+    if !tracked_paths.is_empty() {
+        let mut patterns = git.sparse_checkout_list(&sess.session_dir)?;
+        patterns.retain(|p| p != "!/*");
+        for p in &tracked_paths {
+            if !patterns.contains(p) {
+                patterns.push(p.clone());
+            }
+        }
+        check_untracked_safety(&git, &sess, &patterns)?;
+        git.sparse_checkout_set(&sess.session_dir, &patterns)?;
+    }
 
-    git.sparse_checkout_set(&sess.session_dir, &patterns)?;
+    // non-tracked 파일 symlink 생성
+    if !symlink_paths.is_empty() {
+        crate::symlink::create_symlinks(
+            &sess.repo_path,
+            &sess.session_dir,
+            &symlink_paths,
+        )?;
+    }
 
     println!("노출 목록에 추가 완료:");
     for p in paths {
@@ -35,24 +55,50 @@ pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
 pub fn remove(session_id: &str, paths: &[String]) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
-    let mut patterns = git.sparse_checkout_list(&sess.session_dir)?;
-    let before_len = patterns.len();
+    // 입력 경로를 sparse-checkout 패턴 / symlink로 분류
+    let mut sparse_removals = Vec::new();
+    let mut symlink_removals = Vec::new();
 
-    patterns.retain(|p| !paths.contains(p));
+    for p in paths {
+        let session_path = sess.session_dir.join(p);
+        if session_path.symlink_metadata().map_or(false, |m| m.file_type().is_symlink()) {
+            symlink_removals.push(p.clone());
+        } else {
+            sparse_removals.push(p.clone());
+        }
+    }
 
-    if patterns.len() == before_len {
+    let mut any_removed = false;
+
+    // sparse-checkout 패턴 제거 (기존 로직)
+    if !sparse_removals.is_empty() {
+        let mut patterns = git.sparse_checkout_list(&sess.session_dir)?;
+        let before_len = patterns.len();
+        patterns.retain(|p| !sparse_removals.contains(p));
+        if patterns.len() < before_len {
+            any_removed = true;
+            if patterns.is_empty() {
+                patterns.push("!/*".to_string());
+            }
+            check_untracked_safety(&git, &sess, &patterns)?;
+            git.sparse_checkout_set(&sess.session_dir, &patterns)?;
+        }
+    }
+
+    // symlink 제거
+    for p in &symlink_removals {
+        let target = sess.session_dir.join(p);
+        if target.symlink_metadata().map_or(false, |m| m.file_type().is_symlink()) {
+            std::fs::remove_file(&target)?;
+            crate::symlink::cleanup_empty_parents(&target, &sess.session_dir);
+            any_removed = true;
+        }
+    }
+
+    if !any_removed {
         println!("제거할 패턴이 현재 노출 목록에 없습니다.");
         return Ok(());
     }
-
-    // 빈 상태면 제외 패턴 추가
-    if patterns.is_empty() {
-        patterns.push("!/*".to_string());
-    }
-
-    check_untracked_safety(&git, &sess, &patterns)?;
-
-    git.sparse_checkout_set(&sess.session_dir, &patterns)?;
 
     println!("노출 목록에서 제거 완료:");
     for p in paths {
@@ -65,7 +111,7 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
     let content = fs::read_to_string(file)?;
-    let patterns: Vec<String> = content
+    let all_patterns: Vec<String> = content
         .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
@@ -78,17 +124,50 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
         })
         .collect();
 
-    if patterns.is_empty() {
+    if all_patterns.is_empty() {
         bail!("파일에 유효한 패턴이 없습니다: {file}");
     }
 
-    check_untracked_safety(&git, &sess, &patterns)?;
+    // tracked / non-tracked 분류
+    let tracked_files: std::collections::HashSet<String> =
+        git.ls_tree("HEAD")?.into_iter().collect();
 
-    git.sparse_checkout_set(&sess.session_dir, &patterns)?;
+    let mut sparse_patterns = Vec::new();
+    let mut symlink_paths = Vec::new();
 
-    println!("파일 목록 적용 완료 ({} 패턴):", patterns.len());
-    for p in &patterns {
+    for p in &all_patterns {
+        if p.ends_with('/') || tracked_files.contains(p) || p.starts_with('!') {
+            sparse_patterns.push(p.clone());
+        } else {
+            symlink_paths.push(p.clone());
+        }
+    }
+
+    // sparse-checkout 적용
+    if !sparse_patterns.is_empty() {
+        check_untracked_safety(&git, &sess, &sparse_patterns)?;
+        git.sparse_checkout_set(&sess.session_dir, &sparse_patterns)?;
+    }
+
+    // symlink 생성
+    if !symlink_paths.is_empty() {
+        crate::symlink::create_symlinks(
+            &sess.repo_path,
+            &sess.session_dir,
+            &symlink_paths,
+        )?;
+    }
+
+    // 기존 stale symlink 제거 (apply는 전체 교체 동작)
+    crate::symlink::remove_stale_symlinks(&sess.session_dir, &symlink_paths)?;
+
+    let total = sparse_patterns.len() + symlink_paths.len();
+    println!("파일 목록 적용 완료 ({total} 패턴):");
+    for p in &sparse_patterns {
         println!("  {p}");
+    }
+    for p in &symlink_paths {
+        println!("  {p} [symlink]");
     }
     Ok(())
 }
