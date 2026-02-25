@@ -1,13 +1,35 @@
-# Sparse Hive
-이 프로젝트의 목적은 다음과 같다.
-1. 내 작업 공간에서 AI agent 세션별로 목적에 필요한 파일만 골라서 노출하고 싶다.
-2. `ls`, `grep`, `fzf` 등의 도구를 사용해도 목적에 필요하지 않은 파일은 나오지 않아야한다.
-3. AI agent는 마음대로 파일을 열람하고 수정하고 새 파일을 생성할 수 있어야한다.
-4. AI agent가 작업한 파일을 본래 작업 공간에도 반영할 수 있어야한다.
-5. 필요한 파일 선택은 텍스트로 명시할 수도 있고, 사용자가 입력하기 편한 방법을 제공해야한다.
+# sparsehive
 
-위 목적을 달성하기 위한 구체적인 방안은 다음과 같다.
-1. 작업 공간이 git으로 관리된다고 가정한다.
-2. AI agent의 세션별로 `git worktree`를 이용해서 임의의 브랜치를 생성하고 그 브랜치의 디렉터리를 만든다.
-3. 사용자는 tui를 통해서 노출할 디렉터리 또는 파일을 직접 선택한다. 리스트 파일이 있으면 cli로도 선택이 가능하다.
-4. 세션 디렉터리 내에서 `git sparse-checkout` 기능을 통해 선택한 파일만 노출한다.
+AI 에이전트 세션 매니저. git worktree + sparse-checkout으로 파일 단위 격리 환경을 제공한다.
+
+## 빌드
+
+### macOS (네이티브)
+
+```sh
+cargo build --release
+```
+
+### Linux x86_64 크로스 컴파일 (macOS에서)
+
+Homebrew `musl-cross`를 사용한다.
+
+```sh
+brew install filosottile/musl-cross/musl-cross
+rustup target add x86_64-unknown-linux-musl
+```
+
+`.cargo/config.toml`에 링커를 설정한다:
+
+```toml
+[target.x86_64-unknown-linux-musl]
+linker = "x86_64-linux-musl-gcc"
+```
+
+빌드 시 `RUSTC`를 명시적으로 지정해야 한다. Homebrew로 Rust를 설치한 경우 `rustc`가 Homebrew 경로(`/opt/homebrew/bin/rustc`)로 먼저 잡히면서 rustup의 nightly sysroot를 찾지 못하는 문제가 발생한다.
+
+```sh
+RUSTC=$(rustup which rustc) cargo build --release --target x86_64-unknown-linux-musl
+```
+
+출력: `target/x86_64-unknown-linux-musl/release/sparsehive` (정적 링크 바이너리)
