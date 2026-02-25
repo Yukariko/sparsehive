@@ -494,7 +494,7 @@ fn ui(frame: &mut Frame, app: &App) {
             "[0/0]".to_string()
         };
         format!(
-            " {pos}  \u{2191}\u{2193}/jk:\u{c774}\u{b3d9}  Space:\u{c120}\u{d0dd}  Enter:\u{c5f4}\u{ae30}/\u{b2eb}\u{ae30}  /:\u{ac80}\u{c0c9}  a:\u{c801}\u{c6a9}  q:\u{ce20}\u{c18c} "
+            " {pos}  \u{2191}\u{2193}/jk:\u{c774}\u{b3d9}  Space:\u{c120}\u{d0dd}  Enter:\u{c5f4}\u{ae30}/\u{b2eb}\u{ae30}  /:\u{ac80}\u{c0c9}  a:\u{c801}\u{c6a9}  q:\u{ce58}\u{c18c} "
         )
     };
 
@@ -713,7 +713,7 @@ pub fn select(session_id: &str) -> Result<()> {
             println!("  {p}");
         }
     } else {
-        println!("\u{ce20}\u{c18c}\u{b418}\u{c5c8}\u{c2b5}\u{b2c8}\u{b2e4}.");
+        println!("\u{ce58}\u{c18c}\u{b418}\u{c5c8}\u{c2b5}\u{b2c8}\u{b2e4}.");
     }
 
     Ok(())
