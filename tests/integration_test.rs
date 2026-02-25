@@ -441,6 +441,148 @@ fn test_apply_mixed_tracked_and_untracked_file() {
     assert!(session_dir.join("notes.txt").symlink_metadata().unwrap().file_type().is_symlink());
 }
 
+// ---------------------------------------------------------------------------
+// Item 2: 원본 저장소 수정 내용 세션 반영 테스트
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_add_copies_unstaged_modifications() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "unstaged-mod"])
+        .assert()
+        .success();
+
+    // 원본 저장소에서 파일 수정 (unstaged)
+    fs::write(
+        env.repo_dir.path().join("src/main.rs"),
+        "fn main() { println!(\"modified\"); }\n",
+    )
+    .unwrap();
+
+    // 세션에 파일 추가
+    env.cmd()
+        .args(["add", "unstaged-mod", "src/main.rs"])
+        .assert()
+        .success();
+
+    // 세션에 수정된 내용이 반영되었는지 확인
+    let session_dir = get_session_dir(&env, "unstaged-mod");
+    let content = fs::read_to_string(session_dir.join("src/main.rs")).unwrap();
+    assert_eq!(content, "fn main() { println!(\"modified\"); }\n");
+}
+
+#[test]
+fn test_add_copies_staged_modifications() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "staged-mod"])
+        .assert()
+        .success();
+
+    // 원본 저장소에서 파일 수정 + stage
+    fs::write(
+        env.repo_dir.path().join("src/main.rs"),
+        "fn main() { println!(\"staged\"); }\n",
+    )
+    .unwrap();
+    process::Command::new("git")
+        .args(["add", "src/main.rs"])
+        .current_dir(env.repo_dir.path())
+        .output()
+        .unwrap();
+
+    // 세션에 파일 추가
+    env.cmd()
+        .args(["add", "staged-mod", "src/main.rs"])
+        .assert()
+        .success();
+
+    // 세션에 수정된 내용이 반영되었는지 확인
+    let session_dir = get_session_dir(&env, "staged-mod");
+    let content = fs::read_to_string(session_dir.join("src/main.rs")).unwrap();
+    assert_eq!(content, "fn main() { println!(\"staged\"); }\n");
+}
+
+#[test]
+fn test_add_preserves_session_modifications() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "preserve-mod"])
+        .assert()
+        .success();
+
+    // 먼저 파일을 세션에 추가
+    env.cmd()
+        .args(["add", "preserve-mod", "src/main.rs"])
+        .assert()
+        .success();
+
+    let session_dir = get_session_dir(&env, "preserve-mod");
+
+    // 세션 worktree에서 파일 수정
+    fs::write(
+        session_dir.join("src/main.rs"),
+        "// session only modification\n",
+    )
+    .unwrap();
+
+    // 원본 저장소에서도 같은 파일 수정 (다른 내용)
+    fs::write(
+        env.repo_dir.path().join("src/main.rs"),
+        "// repo modification\n",
+    )
+    .unwrap();
+
+    // 같은 파일을 다시 add (패턴 재적용)
+    env.cmd()
+        .args(["add", "preserve-mod", "src/lib.rs"])
+        .assert()
+        .success();
+
+    // 세션의 수정 내용이 보존되어야 함 (원본 수정으로 덮어쓰지 않음)
+    let content = fs::read_to_string(session_dir.join("src/main.rs")).unwrap();
+    assert_eq!(content, "// session only modification\n");
+}
+
+#[test]
+fn test_apply_copies_repo_modifications() {
+    let env = TestEnv::new();
+    env.cmd()
+        .args(["create", "--name", "apply-mod"])
+        .assert()
+        .success();
+
+    // 원본 저장소에서 파일 수정
+    fs::write(
+        env.repo_dir.path().join("src/lib.rs"),
+        "pub fn hello() { println!(\"modified lib\"); }\n",
+    )
+    .unwrap();
+
+    // apply로 파일 선택
+    let list_file = env.repo_dir.path().join("apply-mod-patterns.txt");
+    fs::write(&list_file, "src/lib.rs\n").unwrap();
+
+    env.cmd()
+        .args([
+            "apply",
+            "apply-mod",
+            "--file",
+            list_file.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    // 세션에 수정된 내용이 반영되었는지 확인
+    let session_dir = get_session_dir(&env, "apply-mod");
+    let content = fs::read_to_string(session_dir.join("src/lib.rs")).unwrap();
+    assert_eq!(
+        content,
+        "pub fn hello() { println!(\"modified lib\"); }\n"
+    );
+}
+
 #[test]
 fn test_add_path_traversal_rejected() {
     let env = TestEnv::new();

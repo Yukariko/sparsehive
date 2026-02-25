@@ -80,6 +80,7 @@ struct App {
     scroll_offset: usize,
     search_mode: bool,
     search_query: String,
+    pre_search_cursor: usize,
     should_quit: bool,
     session_id: String,
     loading: bool,
@@ -685,13 +686,16 @@ fn ui(frame: &mut Frame, app: &App) {
             "[0/0]".to_string()
         };
         format!(
-            " {pos}  \u{2191}\u{2193}/jk:\u{c774}\u{b3d9}  Space:\u{c120}\u{d0dd}  Enter:\u{c5f4}\u{ae30}/\u{b2eb}\u{ae30}  /:\u{ac80}\u{c0c9}  q:\u{c885}\u{b8cc} "
+            " {pos}  \u{2191}\u{2193}/jk:\u{c774}\u{b3d9}  \u{2190}\u{2192}/Enter:\u{c5f4}\u{ae30}/\u{b2eb}\u{ae30}  Space:\u{c120}\u{d0dd}  /:\u{ac80}\u{c0c9}  q:\u{c885}\u{b8cc} "
         )
     };
 
     let status = Paragraph::new(Line::from(Span::styled(
         status_text,
-        Style::default().bg(Color::Blue).fg(Color::White),
+        Style::default()
+            .bg(Color::DarkGray)
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
     )));
     frame.render_widget(status, chunks[1]);
 }
@@ -759,9 +763,44 @@ fn handle_events(app: &mut App) -> Result<bool> {
                     }
                 }
             }
+            KeyCode::Left => {
+                // 열린 디렉터리 → 접기, 그 외 → 부모 디렉터리로 이동
+                // 최상위(root 직속) 항목에서는 더 올라갈 곳이 없으므로 무시
+                if !app.flat_items.is_empty() {
+                    let arena_idx = app.flat_items[app.cursor].arena_idx;
+                    if app.arena[arena_idx].is_dir && app.arena[arena_idx].expanded {
+                        app.arena[arena_idx].expanded = false;
+                        refresh_flat_list(app);
+                    } else if let Some(parent) = app.arena[arena_idx].parent {
+                        if parent != app.root {
+                            if let Some(pos) = app.flat_items.iter().position(|item| item.arena_idx == parent) {
+                                app.cursor = pos;
+                                adjust_scroll(app);
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Right => {
+                // 접힌 디렉터리 → 열기, 열린 디렉터리 → 첫 번째 자식으로 이동
+                // 파일 노드에서는 무시 (디렉터리 열기/닫기 전용)
+                if !app.flat_items.is_empty() {
+                    let arena_idx = app.flat_items[app.cursor].arena_idx;
+                    if app.arena[arena_idx].is_dir {
+                        if !app.arena[arena_idx].expanded {
+                            app.arena[arena_idx].expanded = true;
+                            refresh_flat_list(app);
+                        } else if app.cursor + 1 < app.flat_items.len() {
+                            app.cursor += 1;
+                            adjust_scroll(app);
+                        }
+                    }
+                }
+            }
             KeyCode::Char('/') => {
                 app.search_mode = true;
                 app.search_query.clear();
+                app.pre_search_cursor = app.cursor;
             }
             _ => {}
         }
@@ -773,17 +812,23 @@ fn handle_events(app: &mut App) -> Result<bool> {
 fn handle_search_key(app: &mut App, code: KeyCode) -> Result<bool> {
     match code {
         KeyCode::Esc => {
+            // Cancel search: restore cursor to pre-search position
             app.search_mode = false;
             app.search_query.clear();
             refresh_flat_list(app);
-            // Reset cursor bounds
+            app.cursor = app.pre_search_cursor.min(
+                app.flat_items.len().saturating_sub(1),
+            );
+            adjust_scroll(app);
+        }
+        KeyCode::Enter => {
+            // Exit search mode and return to original view (item 6)
+            app.search_mode = false;
+            app.search_query.clear();
+            refresh_flat_list(app);
             if !app.flat_items.is_empty() && app.cursor >= app.flat_items.len() {
                 app.cursor = app.flat_items.len() - 1;
             }
-        }
-        KeyCode::Enter => {
-            // Keep filter, exit search mode
-            app.search_mode = false;
         }
         KeyCode::Backspace => {
             app.search_query.pop();
@@ -937,6 +982,7 @@ pub fn select(session_id: &str) -> Result<()> {
         scroll_offset: 0,
         search_mode: false,
         search_query: String::new(),
+        pre_search_cursor: 0,
         should_quit: false,
         session_id: session_id.to_string(),
         loading: true,
@@ -983,6 +1029,9 @@ pub fn select(session_id: &str) -> Result<()> {
             &session.session_dir,
             &symlink_paths,
         )?;
+
+        // 4. 원본 저장소 수정 내용을 세션에 반영 (item 2)
+        crate::sparse::copy_repo_modifications(&git, &session)?;
 
         // 결과 출력
         let total = patterns.iter().filter(|p| p.as_str() != "!/*").count() + symlink_paths.len();

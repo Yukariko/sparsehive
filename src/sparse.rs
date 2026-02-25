@@ -45,6 +45,9 @@ pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
         )?;
     }
 
+    // Item 2: 원본 저장소 수정 내용을 세션에 반영
+    copy_repo_modifications(&git, &sess)?;
+
     println!("노출 목록에 추가 완료:");
     for p in paths {
         println!("  + {p}");
@@ -161,6 +164,9 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
     // 기존 stale symlink 제거 (apply는 전체 교체 동작)
     crate::symlink::remove_stale_symlinks(&sess.session_dir, &symlink_paths)?;
 
+    // Item 2: 원본 저장소 수정 내용을 세션에 반영
+    copy_repo_modifications(&git, &sess)?;
+
     let total = sparse_patterns.len() + symlink_paths.len();
     println!("파일 목록 적용 완료 ({total} 패턴):");
     for p in &sparse_patterns {
@@ -226,6 +232,65 @@ pub(crate) fn check_untracked_safety(
              먼저 변경사항을 커밋하거나 정리한 후 다시 시도하세요.",
             at_risk.iter().map(|f| format!("  {f}")).collect::<Vec<_>>().join("\n")
         )).into());
+    }
+
+    Ok(())
+}
+
+/// 원본 저장소에서 수정된(unstaged/staged) 파일의 내용을 세션 worktree에 복사한다.
+/// 세션에서 이미 수정된 파일은 건너뛴다 (세션 변경 보존).
+pub(crate) fn copy_repo_modifications(
+    git: &crate::git::Git,
+    sess: &crate::metadata::SessionMeta,
+) -> Result<()> {
+    let repo_modified = match git.modified_files() {
+        Ok(files) => files,
+        Err(_) => return Ok(()),
+    };
+    if repo_modified.is_empty() {
+        return Ok(());
+    }
+
+    // 세션에서 이미 수정된 파일은 건너뜀
+    let session_modified: std::collections::HashSet<String> =
+        match git.status_short(&sess.session_dir) {
+            Ok(status) => status
+                .lines()
+                .filter_map(|l| l.get(3..))
+                .map(|s| {
+                    let path = s.trim();
+                    match path.rsplit_once(" -> ") {
+                        Some((_old, new)) => new.to_string(),
+                        None => path.to_string(),
+                    }
+                })
+                .filter(|l| !l.is_empty())
+                .collect(),
+            Err(_) => return Ok(()),
+        };
+
+    let mut copied = Vec::new();
+    for file in &repo_modified {
+        if session_modified.contains(file) {
+            continue;
+        }
+        let src = git.repo_path().join(file);
+        let dst = sess.session_dir.join(file);
+        // 원본에 파일이 있고, 세션에도 체크아웃된 경우에만 복사
+        if src.is_file() && dst.is_file() {
+            if let Err(e) = std::fs::copy(&src, &dst) {
+                eprintln!("경고: 수정 파일 반영 실패 ({}): {}", file, e);
+            } else {
+                copied.push(file.clone());
+            }
+        }
+    }
+
+    if !copied.is_empty() {
+        println!("원본 수정 내용 반영 ({} 개):", copied.len());
+        for f in &copied {
+            println!("  {f}");
+        }
     }
 
     Ok(())

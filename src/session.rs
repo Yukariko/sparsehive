@@ -226,10 +226,14 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
 
     if json {
         let patterns = git.sparse_checkout_list(&session.session_dir).unwrap_or_default();
+        let files = git.ls_checked_out(&session.session_dir).unwrap_or_default();
+        let symlinks = crate::symlink::find_symlinks(&session.session_dir).unwrap_or_default();
         let diff = git.diff_stat(&session.session_dir).unwrap_or_default();
         let mut value = serde_json::to_value(session)?;
         if let serde_json::Value::Object(ref mut map) = value {
             map.insert("patterns".to_string(), serde_json::json!(patterns));
+            map.insert("files".to_string(), serde_json::json!(files));
+            map.insert("symlinks".to_string(), serde_json::json!(symlinks));
             map.insert("diff_stat".to_string(), serde_json::json!(diff.trim()));
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -252,6 +256,28 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
             }
         }
         Err(_) => println!("\n노출 패턴: (조회 실패)"),
+    }
+
+    // 개별 파일 목록 (item 8)
+    match git.ls_checked_out(&session.session_dir) {
+        Ok(files) if !files.is_empty() => {
+            println!("\n노출 파일 ({} 개):", files.len());
+            for f in &files {
+                println!("  {f}");
+            }
+        }
+        _ => {}
+    }
+
+    // symlink 파일 목록
+    match crate::symlink::find_symlinks(&session.session_dir) {
+        Ok(symlinks) if !symlinks.is_empty() => {
+            println!("\nSymlink 파일 ({} 개):", symlinks.len());
+            for s in &symlinks {
+                println!("  {s}");
+            }
+        }
+        _ => {}
     }
 
     // 변경된 파일

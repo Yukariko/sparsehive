@@ -190,6 +190,25 @@ impl Git {
         Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
     }
 
+    /// 원본 저장소에서 수정된(unstaged/staged) 파일 경로 목록 반환
+    pub fn modified_files(&self) -> Result<Vec<String>> {
+        let output = self.run(&["diff", "--name-only", "HEAD"])?;
+        Ok(output
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_string())
+            .collect())
+    }
+
+    /// sparse checkout worktree에서 실제 체크아웃된 파일 목록 반환
+    pub fn ls_checked_out(&self, worktree_path: &Path) -> Result<Vec<String>> {
+        let output = Self::run_at(worktree_path, &["ls-files", "-t"])?;
+        Ok(output
+            .lines()
+            .filter_map(|l| l.strip_prefix("H ").map(|s| s.to_string()))
+            .collect())
+    }
+
     /// 원본 저장소에서 .gitignore에 의해 무시된 파일 목록 반환
     pub fn ls_ignored(&self) -> Result<Vec<String>> {
         let output = self.run(&["ls-files", "--others", "--ignored", "--exclude-standard"])?;
