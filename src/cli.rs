@@ -128,10 +128,7 @@ impl Cli {
             Command::Destroy { session_id, force } => {
                 crate::session::destroy(session_id, *force)
             }
-            Command::Select { session_id } => {
-                eprintln!("TUI 모드는 아직 구현되지 않았습니다: {session_id}");
-                Ok(())
-            }
+            Command::Select { session_id } => crate::tui::select(session_id),
             Command::Add { session_id, paths } => {
                 crate::sparse::add(session_id, paths)
             }

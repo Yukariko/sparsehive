@@ -5,6 +5,7 @@ mod metadata;
 mod session;
 mod sparse;
 mod sync_cmd;
+mod tui;
 
 use cli::Cli;
 use error::SparsehiveError;
