@@ -1,67 +1,78 @@
-use anyhow::{bail, Result};
-use std::process::Command;
+use anyhow::Result;
+use std::io::{self, BufRead, Write};
 
 use crate::cli::{SyncStrategy, UpdateStrategy};
+use crate::error::SparsehiveError;
 use crate::session;
+
+fn confirm(prompt: &str) -> Result<bool> {
+    print!("{prompt} (y/N): ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("y"))
+}
 
 pub fn sync(session_id: &str, strategy: &SyncStrategy) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
     // uncommitted 변경 확인
     if git.has_uncommitted_changes(&sess.session_dir)? {
-        bail!(
+        return Err(SparsehiveError::UncommittedChanges(
             "세션에 uncommitted 변경사항이 있습니다.\n\
-             먼저 커밋하거나 정리한 후 다시 시도하세요."
-        );
+             먼저 커밋하거나 정리한 후 다시 시도하세요.".to_string()
+        ).into());
     }
 
     match strategy {
         SyncStrategy::Merge => {
-            println!("세션 브랜치를 원본 브랜치에 머지합니다...");
-            let output = Command::new("git")
-                .args(["merge", &sess.branch])
-                .current_dir(git.repo_path())
-                .status()?;
-            if !output.success() {
-                bail!("머지 실패. 충돌을 수동으로 해결하세요.");
+            let diff_range = format!("{}..{}", sess.base_branch, sess.branch);
+            let stat = git.diff_range_stat(&diff_range)?;
+            if stat.trim().is_empty() {
+                println!("변경사항이 없습니다.");
+                return Ok(());
             }
+            println!("--- 변경 요약 ---\n{stat}");
+            if !confirm("세션 브랜치를 원본 브랜치에 머지합니다. 계속하시겠습니까?")? {
+                println!("취소되었습니다.");
+                return Ok(());
+            }
+            println!("세션 브랜치를 원본 브랜치에 머지합니다...");
+            git.merge(git.repo_path(), &sess.branch)
+                .map_err(|e| SparsehiveError::MergeConflict(
+                    format!("머지 실패. 충돌을 수동으로 해결하세요. ({e})")
+                ))?;
             println!("머지 완료.");
         }
         SyncStrategy::CherryPick => {
-            println!("세션 브랜치의 커밋을 체리픽합니다...");
-            // 세션 브랜치에서 base 이후의 커밋 목록
             let log_range = format!("{}..{}", sess.base_branch, sess.branch);
-            let output = Command::new("git")
-                .args(["rev-list", "--reverse", &log_range])
-                .current_dir(git.repo_path())
-                .output()?;
-            let commits = String::from_utf8(output.stdout)?;
-            let commits: Vec<&str> = commits.lines().collect();
+            let commits = git.rev_list(&log_range)?;
 
             if commits.is_empty() {
                 println!("체리픽할 커밋이 없습니다.");
                 return Ok(());
             }
 
+            let stat = git.diff_range_stat(&log_range)?;
+            println!("--- 변경 요약 ---\n{stat}");
+            if !confirm("세션 브랜치의 커밋을 체리픽합니다. 계속하시겠습니까?")? {
+                println!("취소되었습니다.");
+                return Ok(());
+            }
+
+            println!("세션 브랜치의 커밋을 체리픽합니다...");
             for commit in &commits {
-                let status = Command::new("git")
-                    .args(["cherry-pick", commit])
-                    .current_dir(git.repo_path())
-                    .status()?;
-                if !status.success() {
-                    bail!("체리픽 실패 (커밋: {commit}). 충돌을 수동으로 해결하세요.");
-                }
+                git.cherry_pick(commit)
+                    .map_err(|e| SparsehiveError::MergeConflict(
+                        format!("체리픽 실패 (커밋: {commit}). 충돌을 수동으로 해결하세요. ({e})")
+                    ))?;
             }
             println!("체리픽 완료 ({} 커밋).", commits.len());
         }
         SyncStrategy::Patch => {
             println!("패치 파일을 생성합니다...");
             let diff_range = format!("{}..{}", sess.base_branch, sess.branch);
-            let output = Command::new("git")
-                .args(["diff", &diff_range])
-                .current_dir(git.repo_path())
-                .output()?;
-            let patch = String::from_utf8(output.stdout)?;
+            let patch = git.diff_range(&diff_range)?;
             if patch.trim().is_empty() {
                 println!("변경사항이 없습니다.");
             } else {
@@ -79,39 +90,64 @@ pub fn update(session_id: &str, strategy: &UpdateStrategy) -> Result<()> {
 
     // uncommitted 변경 확인
     if git.has_uncommitted_changes(&sess.session_dir)? {
-        bail!(
+        return Err(SparsehiveError::UncommittedChanges(
             "세션에 uncommitted 변경사항이 있습니다.\n\
-             먼저 커밋 또는 스태시한 후 다시 시도하세요."
-        );
+             먼저 커밋 또는 스태시한 후 다시 시도하세요.".to_string()
+        ).into());
+    }
+
+    let behind_range = format!("{}..{}", sess.branch, sess.base_branch);
+    let behind_commits = git.rev_list(&behind_range)?;
+    let behind_count = behind_commits.len();
+
+    if behind_count == 0 {
+        println!("이미 최신 상태입니다.");
+        return Ok(());
     }
 
     match strategy {
         UpdateStrategy::Merge => {
             println!(
+                "base branch({})가 {} 커밋 앞서 있습니다.",
+                sess.base_branch, behind_count
+            );
+            if !confirm(&format!(
+                "base branch({})를 세션 브랜치에 머지합니다. 계속하시겠습니까?",
+                sess.base_branch
+            ))? {
+                println!("취소되었습니다.");
+                return Ok(());
+            }
+            println!(
                 "base branch({})를 세션 브랜치에 머지합니다...",
                 sess.base_branch
             );
-            let status = Command::new("git")
-                .args(["merge", &sess.base_branch])
-                .current_dir(&sess.session_dir)
-                .status()?;
-            if !status.success() {
-                bail!("머지 실패. 충돌을 수동으로 해결하세요.");
-            }
+            git.merge(&sess.session_dir, &sess.base_branch)
+                .map_err(|e| SparsehiveError::MergeConflict(
+                    format!("머지 실패. 충돌을 수동으로 해결하세요. ({e})")
+                ))?;
             println!("머지 완료.");
         }
         UpdateStrategy::Rebase => {
             println!(
+                "base branch({})가 {} 커밋 앞서 있습니다.",
+                sess.base_branch, behind_count
+            );
+            if !confirm(&format!(
+                "세션 브랜치를 base branch({}) 위에 rebase합니다. 계속하시겠습니까?",
+                sess.base_branch
+            ))? {
+                println!("취소되었습니다.");
+                return Ok(());
+            }
+            println!(
                 "세션 브랜치를 base branch({}) 위에 rebase합니다...",
                 sess.base_branch
             );
-            let status = Command::new("git")
-                .args(["rebase", &sess.base_branch])
-                .current_dir(&sess.session_dir)
-                .status()?;
-            if !status.success() {
-                bail!("rebase 실패. 충돌을 수동으로 해결하세요.");
-            }
+            git.rebase(&sess.session_dir, &sess.base_branch)
+                .map_err(|e| SparsehiveError::MergeConflict(
+                    format!("rebase 실패. 충돌을 수동으로 해결하세요. ({e})")
+                ))?;
             println!("rebase 완료.");
         }
     }

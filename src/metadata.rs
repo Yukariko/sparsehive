@@ -35,7 +35,15 @@ pub struct Registry {
 }
 
 fn data_dir() -> Result<PathBuf> {
-    let base = dirs::data_dir().context("데이터 디렉터리를 찾을 수 없습니다.")?;
+    let base = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        PathBuf::from(xdg)
+    } else if let Ok(home) = std::env::var("HOME") {
+        PathBuf::from(home).join(".local/share")
+    } else {
+        dirs::home_dir()
+            .context("홈 디렉터리를 찾을 수 없습니다.")?
+            .join(".local/share")
+    };
     Ok(base.join("sparsehive"))
 }
 

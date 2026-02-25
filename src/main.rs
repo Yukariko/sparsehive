@@ -1,14 +1,19 @@
 mod cli;
+mod error;
 mod git;
 mod metadata;
 mod session;
 mod sparse;
 mod sync_cmd;
 
-use anyhow::Result;
 use cli::Cli;
+use error::SparsehiveError;
 
-fn main() -> Result<()> {
+fn main() {
     let cli = Cli::parse_args();
-    cli.run()
+    if let Err(e) = cli.run() {
+        let spe = SparsehiveError::from(e);
+        eprintln!("오류: {spe}");
+        std::process::exit(spe.exit_code());
+    }
 }

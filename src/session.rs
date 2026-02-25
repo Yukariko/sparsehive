@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use chrono::Utc;
 
+use crate::error::SparsehiveError;
 use crate::git::Git;
 use crate::metadata::{
     self, RepoMetadata, SessionMeta, SessionStatus,
@@ -73,10 +74,10 @@ pub fn list() -> Result<()> {
     }
 
     println!(
-        "{:<20} {:<12} {:<30} {:<20} {}",
-        "세션 ID", "상태", "브랜치", "생성 시각", "디렉터리"
+        "{:<20} {:<12} {:<30} {:<20} {:<8} {}",
+        "세션 ID", "상태", "브랜치", "생성 시각", "파일 수", "디렉터리"
     );
-    println!("{}", "-".repeat(100));
+    println!("{}", "-".repeat(110));
 
     for s in &meta.sessions {
         let status = match s.status {
@@ -84,12 +85,20 @@ pub fn list() -> Result<()> {
             SessionStatus::Closed => "closed",
         };
         let created = s.created_at.format("%Y-%m-%d %H:%M");
+        let file_count = match git.sparse_checkout_list(&s.session_dir) {
+            Ok(patterns) => {
+                let count = patterns.iter().filter(|p| p.as_str() != "!/*").count();
+                count.to_string()
+            }
+            Err(_) => "-".to_string(),
+        };
         println!(
-            "{:<20} {:<12} {:<30} {:<20} {}",
+            "{:<20} {:<12} {:<30} {:<20} {:<8} {}",
             s.session_id,
             status,
             s.branch,
             created,
+            file_count,
             s.session_dir.display()
         );
     }
@@ -103,7 +112,9 @@ pub fn close(session_id: &str) -> Result<()> {
 
     let session = metadata::find_session_mut(&mut meta, session_id);
     match session {
-        None => bail!("세션을 찾을 수 없습니다: {session_id}"),
+        None => return Err(SparsehiveError::SessionNotFound(
+            format!("세션을 찾을 수 없습니다: {session_id}")
+        ).into()),
         Some(s) => {
             if s.status == SessionStatus::Closed {
                 bail!("이미 닫힌 세션입니다: {session_id}");
@@ -124,7 +135,9 @@ pub fn reopen(session_id: &str) -> Result<()> {
 
     let session = metadata::find_session_mut(&mut meta, session_id);
     match session {
-        None => bail!("세션을 찾을 수 없습니다: {session_id}"),
+        None => return Err(SparsehiveError::SessionNotFound(
+            format!("세션을 찾을 수 없습니다: {session_id}")
+        ).into()),
         Some(s) => {
             if s.status == SessionStatus::Active {
                 bail!("이미 활성 상태인 세션입니다: {session_id}");
@@ -145,16 +158,26 @@ pub fn destroy(session_id: &str, force: bool) -> Result<()> {
 
     let session = metadata::find_session(&meta, session_id);
     let session = match session {
-        None => bail!("세션을 찾을 수 없습니다: {session_id}"),
+        None => return Err(SparsehiveError::SessionNotFound(
+            format!("세션을 찾을 수 없습니다: {session_id}")
+        ).into()),
         Some(s) => s.clone(),
     };
 
     // 미반영 변경사항 확인
-    if !force && git.has_uncommitted_changes(&session.session_dir)? {
-        bail!(
-            "세션에 uncommitted 변경사항이 있습니다.\n\
-             강제 삭제하려면 --force 플래그를 사용하세요."
-        );
+    if !force {
+        if git.has_uncommitted_changes(&session.session_dir)? {
+            return Err(SparsehiveError::UncommittedChanges(
+                "세션에 uncommitted 변경사항이 있습니다.\n\
+                 강제 삭제하려면 --force 플래그를 사용하세요.".to_string()
+            ).into());
+        }
+        if git.has_unsynced_commits(&session.base_branch, &session.branch)? {
+            return Err(SparsehiveError::UncommittedChanges(
+                "세션에 원본 브랜치에 반영되지 않은 커밋이 있습니다.\n\
+                 먼저 `sparsehive sync`로 반영하거나 --force 플래그로 강제 삭제하세요.".to_string()
+            ).into());
+        }
     }
 
     // worktree 제거
@@ -180,12 +203,21 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
 
     let session = metadata::find_session(&meta, session_id);
     let session = match session {
-        None => bail!("세션을 찾을 수 없습니다: {session_id}"),
+        None => return Err(SparsehiveError::SessionNotFound(
+            format!("세션을 찾을 수 없습니다: {session_id}")
+        ).into()),
         Some(s) => s,
     };
 
     if json {
-        println!("{}", serde_json::to_string_pretty(session)?);
+        let patterns = git.sparse_checkout_list(&session.session_dir).unwrap_or_default();
+        let diff = git.diff_stat(&session.session_dir).unwrap_or_default();
+        let mut value = serde_json::to_value(session)?;
+        if let serde_json::Value::Object(ref mut map) = value {
+            map.insert("patterns".to_string(), serde_json::json!(patterns));
+            map.insert("diff_stat".to_string(), serde_json::json!(diff.trim()));
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
 
@@ -226,7 +258,9 @@ pub fn open(session_id: &str) -> Result<()> {
 
     let session = metadata::find_session(&meta, session_id);
     let session = match session {
-        None => bail!("세션을 찾을 수 없습니다: {session_id}"),
+        None => return Err(SparsehiveError::SessionNotFound(
+            format!("세션을 찾을 수 없습니다: {session_id}")
+        ).into()),
         Some(s) => s,
     };
 
@@ -246,7 +280,9 @@ pub fn open(session_id: &str) -> Result<()> {
 fn require_active(meta: &RepoMetadata, session_id: &str) -> Result<SessionMeta> {
     let session = metadata::find_session(meta, session_id);
     match session {
-        None => bail!("세션을 찾을 수 없습니다: {session_id}"),
+        None => Err(SparsehiveError::SessionNotFound(
+            format!("세션을 찾을 수 없습니다: {session_id}")
+        ).into()),
         Some(s) => {
             if s.status == SessionStatus::Closed {
                 bail!("닫힌 세션입니다. 먼저 `sparsehive reopen {session_id}`로 재개하세요.");

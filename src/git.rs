@@ -2,6 +2,8 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::error::SparsehiveError;
+
 pub struct Git {
     repo_path: PathBuf,
 }
@@ -27,9 +29,13 @@ impl Git {
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(from)
             .output()
-            .context("git 실행 실패. git이 설치되어 있는지 확인하세요.")?;
+            .map_err(|e| SparsehiveError::GitNotInstalled(
+                format!("git 실행 실패. git이 설치되어 있는지 확인하세요. ({e})")
+            ))?;
         if !output.status.success() {
-            bail!("현재 디렉터리가 git 저장소가 아닙니다.");
+            return Err(SparsehiveError::NotAGitRepo(
+                "현재 디렉터리가 git 저장소가 아닙니다.".to_string()
+            ).into());
         }
         let path = String::from_utf8(output.stdout)?.trim().to_string();
         Ok(PathBuf::from(path))
@@ -108,7 +114,9 @@ impl Git {
         let output = Command::new("git")
             .arg("--version")
             .output()
-            .context("git이 설치되어 있지 않습니다.")?;
+            .map_err(|e| SparsehiveError::GitNotInstalled(
+                format!("git이 설치되어 있지 않습니다. ({e})")
+            ))?;
         let version_str = String::from_utf8(output.stdout)?;
         // Parse "git version X.Y.Z"
         let parts: Vec<&str> = version_str.trim().split_whitespace().collect();
@@ -120,9 +128,50 @@ impl Git {
             .filter_map(|p| p.parse().ok())
             .collect();
         if version_parts.len() < 2 || version_parts[0] < 2 || (version_parts[0] == 2 && version_parts[1] < 25) {
-            bail!("git 2.25 이상이 필요합니다. 현재 버전: {}", parts[2]);
+            return Err(SparsehiveError::GitNotInstalled(
+                format!("git 2.25 이상이 필요합니다. 현재 버전: {}", parts[2])
+            ).into());
         }
         Ok(())
+    }
+
+    pub fn merge(&self, worktree_path: &Path, branch: &str) -> Result<()> {
+        Self::run_at(worktree_path, &["merge", branch])?;
+        Ok(())
+    }
+
+    pub fn cherry_pick(&self, commit: &str) -> Result<()> {
+        self.run(&["cherry-pick", commit])?;
+        Ok(())
+    }
+
+    pub fn rebase(&self, worktree_path: &Path, base: &str) -> Result<()> {
+        Self::run_at(worktree_path, &["rebase", base])?;
+        Ok(())
+    }
+
+    pub fn rev_list(&self, range: &str) -> Result<Vec<String>> {
+        let output = self.run(&["rev-list", "--reverse", range])?;
+        Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
+    }
+
+    pub fn diff_range(&self, range: &str) -> Result<String> {
+        self.run(&["diff", range])
+    }
+
+    pub fn diff_range_stat(&self, range: &str) -> Result<String> {
+        self.run(&["diff", "--stat", range])
+    }
+
+    pub fn has_unsynced_commits(&self, base_branch: &str, session_branch: &str) -> Result<bool> {
+        let range = format!("{}..{}", base_branch, session_branch);
+        let commits = self.rev_list(&range)?;
+        Ok(!commits.is_empty())
+    }
+
+    pub fn ls_tree(&self, treeish: &str) -> Result<Vec<String>> {
+        let output = self.run(&["ls-tree", "-r", "--name-only", treeish])?;
+        Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {

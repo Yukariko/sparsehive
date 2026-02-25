@@ -1,6 +1,7 @@
 use anyhow::{bail, Result};
 use std::fs;
 
+use crate::error::SparsehiveError;
 use crate::session;
 
 pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
@@ -96,26 +97,58 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
 fn check_untracked_safety(
     git: &crate::git::Git,
     sess: &crate::metadata::SessionMeta,
-    _new_patterns: &[String],
+    new_patterns: &[String],
 ) -> Result<()> {
     let status = git.status_short(&sess.session_dir)?;
     if status.trim().is_empty() {
         return Ok(());
     }
 
-    // untracked 또는 modified 파일 중 새 파일(패턴에 없을 수 있는 것) 확인
-    let untracked: Vec<&str> = status
+    // Extract file paths from status lines
+    let changed_files: Vec<&str> = status
         .lines()
-        .filter(|l| l.starts_with("??") || l.starts_with(" M") || l.starts_with("M ") || l.starts_with("A "))
+        .filter(|l| l.len() > 3)
+        .filter(|l| {
+            l.starts_with("??") || l.starts_with(" M") || l.starts_with("M ") || l.starts_with("A ")
+        })
+        .map(|l| l[3..].trim())
         .collect();
 
-    if !untracked.is_empty() {
-        bail!(
-            "세션에 uncommitted 변경사항이 있습니다. 패턴 재적용 시 파일이 사라질 수 있습니다.\n\
-             먼저 변경사항을 커밋하거나 정리한 후 다시 시도하세요.\n\n\
-             변경된 파일:\n{}",
-            untracked.join("\n")
-        );
+    if changed_files.is_empty() {
+        return Ok(());
+    }
+
+    // Compile patterns (skip exclusion patterns starting with '!')
+    let compiled: Vec<glob::Pattern> = new_patterns
+        .iter()
+        .filter_map(|p| {
+            if p.starts_with('!') {
+                return None;
+            }
+            // For directory patterns like "src/", match "src/**"
+            let pat = if p.ends_with('/') {
+                format!("{}**", p)
+            } else {
+                p.clone()
+            };
+            glob::Pattern::new(&pat).ok()
+        })
+        .collect();
+
+    // Find files at risk (not matching any pattern)
+    let at_risk: Vec<&str> = changed_files
+        .into_iter()
+        .filter(|file| {
+            !compiled.iter().any(|pat| pat.matches(file))
+        })
+        .collect();
+
+    if !at_risk.is_empty() {
+        return Err(SparsehiveError::UncommittedChanges(format!(
+            "패턴 재적용 시 다음 파일이 사라질 수 있습니다:\n{}\n\n\
+             먼저 변경사항을 커밋하거나 정리한 후 다시 시도하세요.",
+            at_risk.iter().map(|f| format!("  {f}")).collect::<Vec<_>>().join("\n")
+        )).into());
     }
 
     Ok(())
