@@ -123,11 +123,15 @@ impl Git {
         if parts.len() < 3 {
             bail!("git 버전을 파싱할 수 없습니다: {version_str}");
         }
-        let version_parts: Vec<u32> = parts[2]
-            .split('.')
-            .filter_map(|p| p.parse().ok())
-            .collect();
-        if version_parts.len() < 2 || version_parts[0] < 2 || (version_parts[0] == 2 && version_parts[1] < 25) {
+        let segments: Vec<&str> = parts[2].split('.').collect();
+        if segments.len() < 2 {
+            bail!("git 버전 형식을 인식할 수 없습니다: {}", parts[2]);
+        }
+        let major: u32 = segments[0].parse()
+            .map_err(|_| anyhow::anyhow!("git major 버전 파싱 실패: {}", segments[0]))?;
+        let minor: u32 = segments[1].parse()
+            .map_err(|_| anyhow::anyhow!("git minor 버전 파싱 실패: {}", segments[1]))?;
+        if major < 2 || (major == 2 && minor < 25) {
             return Err(SparsehiveError::GitNotInstalled(
                 format!("git 2.25 이상이 필요합니다. 현재 버전: {}", parts[2])
             ).into());

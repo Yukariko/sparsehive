@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use chrono::Utc;
 
 use crate::error::SparsehiveError;
@@ -23,13 +23,28 @@ pub fn create(name: Option<&str>, base: Option<&str>) -> Result<()> {
         None => format!("{commit_hash}-{uuid_short}"),
     };
 
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+        || session_id.starts_with('.')
+    {
+        bail!("유효하지 않은 세션 ID입니다 (경로 구분자, '..', '.'으로 시작하는 이름은 사용 불가): {session_id}");
+    }
+
     // 중복 확인
     if metadata::find_session(&meta, &session_id).is_some() {
         bail!("이미 존재하는 세션 ID입니다: {session_id}");
     }
 
     let base_branch = match base {
-        Some(b) => b.to_string(),
+        Some(b) => {
+            let b = b.to_string();
+            if b.starts_with('-') {
+                bail!("브랜치 이름이 '-'로 시작할 수 없습니다: {b}");
+            }
+            b
+        }
         None => git.head_branch()?,
     };
 
@@ -37,7 +52,7 @@ pub fn create(name: Option<&str>, base: Option<&str>) -> Result<()> {
     let branch_name = format!("sparsehive/{session_id}");
 
     // worktree 생성
-    std::fs::create_dir_all(session_dir.parent().unwrap())?;
+    std::fs::create_dir_all(session_dir.parent().context("유효하지 않은 경로")?)?;
     git.worktree_add(&session_dir, &branch_name)?;
 
     // sparse-checkout 초기화 (non-cone, 빈 상태)

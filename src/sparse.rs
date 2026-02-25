@@ -108,10 +108,8 @@ fn check_untracked_safety(
     let changed_files: Vec<&str> = status
         .lines()
         .filter(|l| l.len() > 3)
-        .filter(|l| {
-            l.starts_with("??") || l.starts_with(" M") || l.starts_with("M ") || l.starts_with("A ")
-        })
         .map(|l| l[3..].trim())
+        .filter(|l| !l.is_empty())
         .collect();
 
     if changed_files.is_empty() {

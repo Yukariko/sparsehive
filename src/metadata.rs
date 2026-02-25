@@ -62,7 +62,7 @@ pub fn load_registry() -> Result<Registry> {
 
 pub fn save_registry(registry: &Registry) -> Result<()> {
     let path = registry_path()?;
-    fs::create_dir_all(path.parent().unwrap())?;
+    fs::create_dir_all(path.parent().context("유효하지 않은 경로")?)?;
     let content = serde_json::to_string_pretty(registry)?;
     fs::write(&path, content)?;
     Ok(())
@@ -70,7 +70,9 @@ pub fn save_registry(registry: &Registry) -> Result<()> {
 
 pub fn resolve_repo_name(repo_path: &Path) -> Result<String> {
     let registry = load_registry()?;
-    let key = repo_path.to_string_lossy().to_string();
+    let key = repo_path.to_str()
+        .context("저장소 경로가 유효한 UTF-8이 아닙니다")?
+        .to_string();
     match registry.repos.get(&key) {
         Some(name) => Ok(name.clone()),
         None => bail!(
@@ -82,7 +84,9 @@ pub fn resolve_repo_name(repo_path: &Path) -> Result<String> {
 
 pub fn register_repo(repo_path: &Path) -> Result<String> {
     let mut registry = load_registry()?;
-    let key = repo_path.to_string_lossy().to_string();
+    let key = repo_path.to_str()
+        .context("저장소 경로가 유효한 UTF-8이 아닙니다")?
+        .to_string();
 
     if let Some(name) = registry.repos.get(&key) {
         return Ok(name.clone());
@@ -98,6 +102,9 @@ pub fn register_repo(repo_path: &Path) -> Result<String> {
     let name = if existing_names.contains(&&basename) {
         let mut i = 2;
         loop {
+            if i > 10000 {
+                bail!("저장소 이름 생성 실패: 동일 이름의 저장소가 너무 많습니다");
+            }
             let candidate = format!("{basename}-{i}");
             if !existing_names.contains(&&candidate) {
                 break candidate;
@@ -114,6 +121,9 @@ pub fn register_repo(repo_path: &Path) -> Result<String> {
 }
 
 pub fn repo_metadata_dir(repo_name: &str) -> Result<PathBuf> {
+    if repo_name.contains('/') || repo_name.contains('\\') || repo_name.contains("..") {
+        bail!("유효하지 않은 저장소 이름: {repo_name}");
+    }
     Ok(data_dir()?.join(repo_name))
 }
 
@@ -132,7 +142,7 @@ pub fn load_metadata(repo_name: &str) -> Result<RepoMetadata> {
 
 pub fn save_metadata(repo_name: &str, metadata: &RepoMetadata) -> Result<()> {
     let path = metadata_path(repo_name)?;
-    fs::create_dir_all(path.parent().unwrap())?;
+    fs::create_dir_all(path.parent().context("유효하지 않은 경로")?)?;
     let content = serde_json::to_string_pretty(metadata)?;
     fs::write(&path, content)?;
     Ok(())

@@ -76,9 +76,9 @@ pub fn sync(session_id: &str, strategy: &SyncStrategy) -> Result<()> {
             if patch.trim().is_empty() {
                 println!("변경사항이 없습니다.");
             } else {
-                let patch_file = format!("{}.patch", sess.session_id);
+                let patch_file = sess.session_dir.join(format!("{}.patch", sess.session_id));
                 std::fs::write(&patch_file, &patch)?;
-                println!("패치 파일 생성 완료: {patch_file}");
+                println!("패치 파일 생성 완료: {}", patch_file.display());
             }
         }
     }
