@@ -306,52 +306,54 @@ fn test_auto_generated_session_id() {
 }
 
 #[test]
-fn test_add_untracked_file_creates_symlink() {
+fn test_add_untracked_file_creates_copy() {
     let env = TestEnv::new();
     env.cmd()
-        .args(["create", "--name", "symlink-test"])
+        .args(["create", "--name", "copy-test"])
         .assert()
         .success();
 
     env.create_untracked_file("notes.txt", "hello");
 
     env.cmd()
-        .args(["add", "symlink-test", "notes.txt"])
+        .args(["add", "copy-test", "notes.txt"])
         .assert()
         .success()
         .stdout(contains("노출 목록에 추가 완료"));
 
-    let session_dir = get_session_dir(&env, "symlink-test");
-    let symlink_path = session_dir.join("notes.txt");
-    assert!(symlink_path.symlink_metadata().unwrap().file_type().is_symlink());
+    let session_dir = get_session_dir(&env, "copy-test");
+    let copy_path = session_dir.join("notes.txt");
+    assert!(copy_path.exists());
+    assert!(copy_path.is_file());
+    assert_eq!(fs::read_to_string(&copy_path).unwrap(), "hello");
 }
 
 #[test]
-fn test_remove_symlinked_file() {
+fn test_remove_copied_file() {
     let env = TestEnv::new();
     env.cmd()
-        .args(["create", "--name", "rm-symlink"])
+        .args(["create", "--name", "rm-copy"])
         .assert()
         .success();
 
     env.create_untracked_file("temp.txt", "temp");
     env.cmd()
-        .args(["add", "rm-symlink", "temp.txt"])
+        .args(["add", "rm-copy", "temp.txt"])
         .assert()
         .success();
 
     env.cmd()
-        .args(["remove", "rm-symlink", "temp.txt"])
+        .args(["remove", "rm-copy", "temp.txt"])
         .assert()
         .success()
         .stdout(contains("노출 목록에서 제거 완료"));
 
-    let session_dir = get_session_dir(&env, "rm-symlink");
+    let session_dir = get_session_dir(&env, "rm-copy");
     assert!(!session_dir.join("temp.txt").exists());
 }
 
 #[test]
-fn test_destroy_cleans_symlinks() {
+fn test_destroy_cleans_copies() {
     let env = TestEnv::new();
     env.cmd()
         .args(["create", "--name", "destroy-sym"])
@@ -392,11 +394,12 @@ fn test_add_mixed_tracked_and_untracked() {
 
     let session_dir = get_session_dir(&env, "mixed-test");
     assert!(session_dir.join("src/main.rs").exists());
-    assert!(session_dir.join("scratch.txt").symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(session_dir.join("scratch.txt").exists());
+    assert!(session_dir.join("scratch.txt").is_file());
 }
 
 #[test]
-fn test_add_ignored_file_creates_symlink() {
+fn test_add_ignored_file_creates_copy() {
     let env = TestEnv::new();
     env.cmd()
         .args(["create", "--name", "ignored-test"])
@@ -412,10 +415,11 @@ fn test_add_ignored_file_creates_symlink() {
         .stdout(contains("노출 목록에 추가 완료"));
 
     let session_dir = get_session_dir(&env, "ignored-test");
-    let symlink_path = session_dir.join("build.log");
-    assert!(symlink_path.symlink_metadata().unwrap().file_type().is_symlink());
-    // symlink가 원본 내용을 가리키는지 확인
-    assert_eq!(fs::read_to_string(&symlink_path).unwrap(), "build output");
+    let copy_path = session_dir.join("build.log");
+    assert!(copy_path.exists());
+    assert!(copy_path.is_file());
+    // 복사된 파일이 원본 내용과 동일한지 확인
+    assert_eq!(fs::read_to_string(&copy_path).unwrap(), "build output");
 }
 
 #[test]
@@ -438,7 +442,8 @@ fn test_apply_mixed_tracked_and_untracked_file() {
 
     let session_dir = get_session_dir(&env, "apply-mix");
     assert!(session_dir.join("src/main.rs").exists());
-    assert!(session_dir.join("notes.txt").symlink_metadata().unwrap().file_type().is_symlink());
+    assert!(session_dir.join("notes.txt").exists());
+    assert!(session_dir.join("notes.txt").is_file());
 }
 
 // ---------------------------------------------------------------------------

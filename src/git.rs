@@ -24,7 +24,39 @@ impl Git {
         &self.repo_path
     }
 
+    /// git 저장소의 루트 경로를 찾는다.
+    /// worktree 내부에서 실행된 경우에도 원본 저장소의 루트를 반환한다.
     pub fn find_repo_root(from: &Path) -> Result<PathBuf> {
+        // 먼저 --git-common-dir로 공유 .git 디렉터리를 확인하여
+        // worktree인 경우 원본 저장소를 찾는다.
+        let common_dir_output = Command::new("git")
+            .args(["rev-parse", "--git-common-dir"])
+            .current_dir(from)
+            .output()
+            .map_err(|e| SparsehiveError::GitNotInstalled(
+                format!("git 실행 실패. git이 설치되어 있는지 확인하세요. ({e})")
+            ))?;
+
+        if common_dir_output.status.success() {
+            let common_dir = String::from_utf8(common_dir_output.stdout)?.trim().to_string();
+            let common_path = if std::path::Path::new(&common_dir).is_absolute() {
+                PathBuf::from(&common_dir)
+            } else {
+                from.join(&common_dir)
+            };
+
+            // common dir이 .git/worktrees/... 가 아닌 .git 자체를 가리키면
+            // 그 부모가 원본 저장소 루트
+            if let Ok(canonical) = common_path.canonicalize() {
+                if canonical.file_name().is_some_and(|n| n == ".git") {
+                    if let Some(parent) = canonical.parent() {
+                        return Ok(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+
+        // fallback: --show-toplevel (일반 저장소이거나 위 방법이 실패한 경우)
         let output = Command::new("git")
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(from)

@@ -68,7 +68,7 @@ struct LoadResult {
     untracked: Vec<String>,
     ignored: Vec<String>,
     current_patterns: Vec<String>,
-    existing_symlinks: Vec<String>,
+    existing_copies: Vec<String>,
     session_status: String,
 }
 
@@ -218,13 +218,13 @@ fn mark_current_patterns(arena: &mut Vec<TreeNode>, root: usize, patterns: &[Str
     propagate_check_state(arena, root);
 }
 
-/// 기존 symlink에 해당하는 노드를 Checked로 마킹한다.
-fn mark_symlinked_files(arena: &mut Vec<TreeNode>, root: usize, symlink_paths: &[String]) {
-    if symlink_paths.is_empty() {
+/// 기존 복사 파일에 해당하는 노드를 Checked로 마킹한다.
+fn mark_copied_files(arena: &mut Vec<TreeNode>, root: usize, copy_paths: &[String]) {
+    if copy_paths.is_empty() {
         return;
     }
     let path_set: std::collections::HashSet<&str> =
-        symlink_paths.iter().map(|s| s.as_str()).collect();
+        copy_paths.iter().map(|s| s.as_str()).collect();
 
     for (i, node) in arena.iter_mut().enumerate() {
         if i == root {
@@ -356,6 +356,13 @@ fn build_flat_list(arena: &[TreeNode], root: usize, search_query: &str) -> Vec<F
             }
         }
 
+        // 직접 매칭된 디렉터리 식별 (하위를 자동 확장하지 않기 위함)
+        let direct_match_dirs: std::collections::HashSet<usize> = matching_indices
+            .iter()
+            .filter(|&&idx| arena[idx].is_dir)
+            .copied()
+            .collect();
+
         // Collect ancestors of matching nodes
         let mut visible: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for &idx in &matching_indices {
@@ -370,10 +377,10 @@ fn build_flat_list(arena: &[TreeNode], root: usize, search_query: &str) -> Vec<F
             }
         }
 
-        // Build flat list showing only visible nodes, all expanded
+        // Build flat list showing only visible nodes
         let children = &arena[root].children;
         for &child in children {
-            flatten_node_filtered(arena, child, 0, &mut items, &visible);
+            flatten_node_filtered(arena, child, 0, &mut items, &visible, &direct_match_dirs);
         }
     }
 
@@ -406,25 +413,31 @@ fn flatten_node_filtered(
     depth: usize,
     items: &mut Vec<FlatItem>,
     visible: &std::collections::HashSet<usize>,
+    direct_match_dirs: &std::collections::HashSet<usize>,
 ) {
     if !visible.contains(&idx) {
         return;
     }
     let node = &arena[idx];
+
+    // 직접 매칭된 디렉터리는 접힌 상태로 표시 (하위를 자동 확장하지 않음)
+    // 조상 디렉터리(매칭 자식의 경로)는 확장 상태로 표시
+    let show_expanded = node.is_dir && !direct_match_dirs.contains(&idx);
+
     items.push(FlatItem {
         arena_idx: idx,
         depth,
         name: node.name.clone(),
         is_dir: node.is_dir,
-        expanded: true, // Always show expanded in search
+        expanded: show_expanded,
         selected: node.selected,
         origin: node.origin,
         modified: node.modified,
     });
 
-    if node.is_dir {
+    if node.is_dir && show_expanded {
         for &child in &node.children {
-            flatten_node_filtered(arena, child, depth + 1, items, visible);
+            flatten_node_filtered(arena, child, depth + 1, items, visible, direct_match_dirs);
         }
     }
 }
@@ -463,27 +476,27 @@ fn set_recursive(arena: &mut Vec<TreeNode>, idx: usize, state: CheckState) {
 // Collect patterns for sparse-checkout
 // ---------------------------------------------------------------------------
 
-/// 선택된 노드를 sparse-checkout 패턴과 symlink 경로로 분리한다.
-fn collect_patterns_and_symlinks(
+/// 선택된 노드를 sparse-checkout 패턴과 복사 경로로 분리한다.
+fn collect_patterns_and_copies(
     arena: &[TreeNode],
     root: usize,
 ) -> (Vec<String>, Vec<String>) {
     let mut patterns = Vec::new();
-    let mut symlink_paths = Vec::new();
-    collect_inner(arena, root, &mut patterns, &mut symlink_paths);
+    let mut copy_paths = Vec::new();
+    collect_inner(arena, root, &mut patterns, &mut copy_paths);
 
     if patterns.is_empty() {
         patterns.push("!/*".to_string());
     }
 
-    (patterns, symlink_paths)
+    (patterns, copy_paths)
 }
 
 fn collect_inner(
     arena: &[TreeNode],
     idx: usize,
     patterns: &mut Vec<String>,
-    symlink_paths: &mut Vec<String>,
+    copy_paths: &mut Vec<String>,
 ) {
     let node = &arena[idx];
 
@@ -492,7 +505,7 @@ fn collect_inner(
     }
 
     if node.is_dir && node.selected == CheckState::Checked && !node.path.is_empty() {
-        collect_dir_leaves(arena, idx, patterns, symlink_paths);
+        collect_dir_leaves(arena, idx, patterns, copy_paths);
         return;
     }
 
@@ -502,13 +515,13 @@ fn collect_inner(
             match node.origin {
                 FileOrigin::Tracked => patterns.push(node.path.clone()),
                 FileOrigin::Untracked | FileOrigin::Ignored => {
-                    symlink_paths.push(node.path.clone());
+                    copy_paths.push(node.path.clone());
                 }
             }
         }
     } else {
         for &child in children {
-            collect_inner(arena, child, patterns, symlink_paths);
+            collect_inner(arena, child, patterns, copy_paths);
         }
     }
 }
@@ -517,14 +530,14 @@ fn collect_dir_leaves(
     arena: &[TreeNode],
     idx: usize,
     patterns: &mut Vec<String>,
-    symlink_paths: &mut Vec<String>,
+    copy_paths: &mut Vec<String>,
 ) {
     let has_non_tracked = has_non_tracked_leaves(arena, idx);
 
     if !has_non_tracked {
         patterns.push(format!("{}/", arena[idx].path));
     } else {
-        collect_leaves_individually(arena, idx, patterns, symlink_paths);
+        collect_leaves_individually(arena, idx, patterns, copy_paths);
     }
 }
 
@@ -540,19 +553,19 @@ fn collect_leaves_individually(
     arena: &[TreeNode],
     idx: usize,
     patterns: &mut Vec<String>,
-    symlink_paths: &mut Vec<String>,
+    copy_paths: &mut Vec<String>,
 ) {
     let node = &arena[idx];
     if node.children.is_empty() {
         match node.origin {
             FileOrigin::Tracked => patterns.push(node.path.clone()),
             FileOrigin::Untracked | FileOrigin::Ignored => {
-                symlink_paths.push(node.path.clone());
+                copy_paths.push(node.path.clone());
             }
         }
     } else {
         for &child in &node.children {
-            collect_leaves_individually(arena, child, patterns, symlink_paths);
+            collect_leaves_individually(arena, child, patterns, copy_paths);
         }
     }
 }
@@ -919,8 +932,8 @@ fn initialize_tree(app: &mut App, data: LoadResult) {
     // 기존 sparse-checkout 패턴으로 tracked 파일 마킹
     mark_current_patterns(&mut arena, root, &data.current_patterns);
 
-    // 기존 symlink로 untracked/ignored 파일 마킹
-    mark_symlinked_files(&mut arena, root, &data.existing_symlinks);
+    // 기존 복사 파일로 untracked/ignored 파일 마킹
+    mark_copied_files(&mut arena, root, &data.existing_copies);
 
     // 세션 worktree의 modified/staged 파일 마킹
     let modified_files = parse_status(&data.session_status);
@@ -959,8 +972,8 @@ pub fn select(session_id: &str) -> Result<()> {
         let current_patterns = bg_git
             .sparse_checkout_list(&session_dir)
             .unwrap_or_default();
-        let existing_symlinks =
-            crate::symlink::find_symlinks(&session_dir).unwrap_or_default();
+        let existing_copies =
+            crate::copies::find_copies(&session_dir).unwrap_or_default();
         // 세션 worktree의 수정 상태 (item 2)
         let session_status = bg_git.status_short(&session_dir).unwrap_or_default();
 
@@ -969,7 +982,7 @@ pub fn select(session_id: &str) -> Result<()> {
             untracked,
             ignored,
             current_patterns,
-            existing_symlinks,
+            existing_copies,
             session_status,
         });
     });
@@ -1003,10 +1016,10 @@ pub fn select(session_id: &str) -> Result<()> {
 
     // 종료 시 항상 적용 (item 1)
     if !app.arena.is_empty() {
-        let (patterns, symlink_paths) = collect_patterns_and_symlinks(&app.arena, app.root);
+        let (patterns, copy_paths) = collect_patterns_and_copies(&app.arena, app.root);
 
         // 선택 항목이 없으면 적용하지 않음
-        if patterns.len() == 1 && patterns[0] == "!/*" && symlink_paths.is_empty() {
+        if patterns.len() == 1 && patterns[0] == "!/*" && copy_paths.is_empty() {
             println!("선택된 항목이 없습니다. 변경사항을 적용하지 않습니다.");
             return Ok(());
         }
@@ -1017,32 +1030,32 @@ pub fn select(session_id: &str) -> Result<()> {
         // 1. tracked 파일: sparse-checkout 적용
         git.sparse_checkout_set(&session.session_dir, &patterns)?;
 
-        // 2. untracked/ignored 파일: symlink 생성
-        crate::symlink::create_symlinks(
+        // 2. untracked/ignored 파일: 복사
+        crate::copies::create_copies(
             &session.repo_path,
             &session.session_dir,
-            &symlink_paths,
+            &copy_paths,
         )?;
 
-        // 3. 선택 해제된 symlink 제거
-        crate::symlink::remove_stale_symlinks(
+        // 3. 선택 해제된 복사 파일 제거
+        crate::copies::remove_stale_copies(
             &session.session_dir,
-            &symlink_paths,
+            &copy_paths,
         )?;
 
         // 4. 원본 저장소 수정 내용을 세션에 반영 (item 2)
         crate::sparse::copy_repo_modifications(&git, &session)?;
 
         // 결과 출력
-        let total = patterns.iter().filter(|p| p.as_str() != "!/*").count() + symlink_paths.len();
+        let total = patterns.iter().filter(|p| p.as_str() != "!/*").count() + copy_paths.len();
         println!("적용 완료 ({total}개 항목):");
         for p in &patterns {
             if p != "!/*" {
                 println!("  {p}");
             }
         }
-        for p in &symlink_paths {
-            println!("  {p} [symlink]");
+        for p in &copy_paths {
+            println!("  {p} [copy]");
         }
     }
 

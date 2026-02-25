@@ -13,13 +13,13 @@ pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
 
     // 입력 경로를 tracked / non-tracked로 분류
     let mut tracked_paths = Vec::new();
-    let mut symlink_paths = Vec::new();
+    let mut copy_paths = Vec::new();
 
     for p in paths {
         if p.ends_with('/') || tracked_files.contains(p) {
             tracked_paths.push(p.clone());
         } else {
-            symlink_paths.push(p.clone());
+            copy_paths.push(p.clone());
         }
     }
 
@@ -36,12 +36,12 @@ pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
         git.sparse_checkout_set(&sess.session_dir, &patterns)?;
     }
 
-    // non-tracked 파일 symlink 생성
-    if !symlink_paths.is_empty() {
-        crate::symlink::create_symlinks(
+    // non-tracked 파일 복사
+    if !copy_paths.is_empty() {
+        crate::copies::create_copies(
             &sess.repo_path,
             &sess.session_dir,
-            &symlink_paths,
+            &copy_paths,
         )?;
     }
 
@@ -58,14 +58,14 @@ pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
 pub fn remove(session_id: &str, paths: &[String]) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
-    // 입력 경로를 sparse-checkout 패턴 / symlink로 분류
+    // 입력 경로를 sparse-checkout 패턴 / 복사 파일로 분류
     let mut sparse_removals = Vec::new();
-    let mut symlink_removals = Vec::new();
+    let mut copy_removals = Vec::new();
 
+    let manifest = crate::copies::load_copies_manifest(&sess.session_dir)?;
     for p in paths {
-        let session_path = sess.session_dir.join(p);
-        if session_path.symlink_metadata().map_or(false, |m| m.file_type().is_symlink()) {
-            symlink_removals.push(p.clone());
+        if manifest.iter().any(|m| m == p) {
+            copy_removals.push(p.clone());
         } else {
             sparse_removals.push(p.clone());
         }
@@ -88,14 +88,22 @@ pub fn remove(session_id: &str, paths: &[String]) -> Result<()> {
         }
     }
 
-    // symlink 제거
-    for p in &symlink_removals {
-        let target = sess.session_dir.join(p);
-        if target.symlink_metadata().map_or(false, |m| m.file_type().is_symlink()) {
-            std::fs::remove_file(&target)?;
-            crate::symlink::cleanup_empty_parents(&target, &sess.session_dir);
-            any_removed = true;
+    // 복사 파일 제거
+    if !copy_removals.is_empty() {
+        for p in &copy_removals {
+            let target = sess.session_dir.join(p);
+            if target.exists() {
+                std::fs::remove_file(&target)?;
+                crate::copies::cleanup_empty_parents(&target, &sess.session_dir);
+                any_removed = true;
+            }
         }
+        // 매니페스트 갱신
+        let new_manifest: Vec<String> = manifest
+            .into_iter()
+            .filter(|p| !copy_removals.contains(p))
+            .collect();
+        crate::copies::save_copies_manifest(&sess.session_dir, &new_manifest)?;
     }
 
     if !any_removed {
@@ -136,13 +144,13 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
         git.ls_tree("HEAD")?.into_iter().collect();
 
     let mut sparse_patterns = Vec::new();
-    let mut symlink_paths = Vec::new();
+    let mut copy_paths = Vec::new();
 
     for p in &all_patterns {
         if p.ends_with('/') || tracked_files.contains(p) || p.starts_with('!') {
             sparse_patterns.push(p.clone());
         } else {
-            symlink_paths.push(p.clone());
+            copy_paths.push(p.clone());
         }
     }
 
@@ -152,28 +160,28 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
         git.sparse_checkout_set(&sess.session_dir, &sparse_patterns)?;
     }
 
-    // symlink 생성
-    if !symlink_paths.is_empty() {
-        crate::symlink::create_symlinks(
+    // 복사 파일 생성
+    if !copy_paths.is_empty() {
+        crate::copies::create_copies(
             &sess.repo_path,
             &sess.session_dir,
-            &symlink_paths,
+            &copy_paths,
         )?;
     }
 
-    // 기존 stale symlink 제거 (apply는 전체 교체 동작)
-    crate::symlink::remove_stale_symlinks(&sess.session_dir, &symlink_paths)?;
+    // 기존 stale 복사 파일 제거 (apply는 전체 교체 동작)
+    crate::copies::remove_stale_copies(&sess.session_dir, &copy_paths)?;
 
     // Item 2: 원본 저장소 수정 내용을 세션에 반영
     copy_repo_modifications(&git, &sess)?;
 
-    let total = sparse_patterns.len() + symlink_paths.len();
+    let total = sparse_patterns.len() + copy_paths.len();
     println!("파일 목록 적용 완료 ({total} 패턴):");
     for p in &sparse_patterns {
         println!("  {p}");
     }
-    for p in &symlink_paths {
-        println!("  {p} [symlink]");
+    for p in &copy_paths {
+        println!("  {p} [copy]");
     }
     Ok(())
 }

@@ -59,6 +59,36 @@ pub fn create(name: Option<&str>, base: Option<&str>) -> Result<()> {
     git.sparse_checkout_init_no_cone(&session_dir)?;
     git.sparse_checkout_set(&session_dir, &["!/*".to_string()])?;
 
+    // .sparsehive-copies 매니페스트를 worktree의 info/exclude에 등록
+    // worktree에서는 .git이 파일이므로 git rev-parse --git-dir로 실제 경로를 찾는다
+    if let Ok(output) = std::process::Command::new("git")
+        .args(["rev-parse", "--git-dir"])
+        .current_dir(&session_dir)
+        .output()
+    {
+        if output.status.success() {
+            let git_dir_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let git_dir = std::path::PathBuf::from(&git_dir_str);
+            let git_dir = if git_dir.is_absolute() {
+                git_dir
+            } else {
+                session_dir.join(git_dir)
+            };
+            let exclude_path = git_dir.join("info").join("exclude");
+            if let Some(parent) = exclude_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let mut exclude_content = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+            if !exclude_content.contains(".sparsehive-copies") {
+                if !exclude_content.ends_with('\n') && !exclude_content.is_empty() {
+                    exclude_content.push('\n');
+                }
+                exclude_content.push_str(".sparsehive-copies\n");
+                let _ = std::fs::write(&exclude_path, exclude_content);
+            }
+        }
+    }
+
     // 메타데이터 저장
     let session = SessionMeta {
         session_id: session_id.clone(),
@@ -227,13 +257,13 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
     if json {
         let patterns = git.sparse_checkout_list(&session.session_dir).unwrap_or_default();
         let files = git.ls_checked_out(&session.session_dir).unwrap_or_default();
-        let symlinks = crate::symlink::find_symlinks(&session.session_dir).unwrap_or_default();
+        let copies = crate::copies::find_copies(&session.session_dir).unwrap_or_default();
         let diff = git.diff_stat(&session.session_dir).unwrap_or_default();
         let mut value = serde_json::to_value(session)?;
         if let serde_json::Value::Object(ref mut map) = value {
             map.insert("patterns".to_string(), serde_json::json!(patterns));
             map.insert("files".to_string(), serde_json::json!(files));
-            map.insert("symlinks".to_string(), serde_json::json!(symlinks));
+            map.insert("copies".to_string(), serde_json::json!(copies));
             map.insert("diff_stat".to_string(), serde_json::json!(diff.trim()));
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
@@ -269,12 +299,12 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
         _ => {}
     }
 
-    // symlink 파일 목록
-    match crate::symlink::find_symlinks(&session.session_dir) {
-        Ok(symlinks) if !symlinks.is_empty() => {
-            println!("\nSymlink 파일 ({} 개):", symlinks.len());
-            for s in &symlinks {
-                println!("  {s}");
+    // 복사된 파일 목록
+    match crate::copies::find_copies(&session.session_dir) {
+        Ok(copies) if !copies.is_empty() => {
+            println!("\n복사된 파일 ({} 개):", copies.len());
+            for c in &copies {
+                println!("  {c}");
             }
         }
         _ => {}
@@ -339,4 +369,34 @@ pub fn get_active_session(session_id: &str) -> Result<(Git, String, SessionMeta)
     let meta = metadata::load_metadata(&repo_name)?;
     let session = require_active(&meta, session_id)?;
     Ok((git, repo_name, session))
+}
+
+/// 현재 디렉터리가 sparsehive 세션 워크트리인 경우 세션 ID를 자동 감지한다.
+pub fn detect_session_from_cwd() -> Result<String> {
+    let cwd = std::env::current_dir()?;
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(&cwd)
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {
+            let branch = String::from_utf8(out.stdout)?.trim().to_string();
+            if let Some(id) = branch.strip_prefix("sparsehive/") {
+                return Ok(id.to_string());
+            }
+            if branch == "HEAD" {
+                anyhow::bail!(
+                    "현재 detached HEAD 상태입니다. 세션 ID를 직접 지정하세요.\n\
+                     사용법: sparsehive <command> <session-id>"
+                );
+            }
+        }
+        _ => {}
+    }
+
+    anyhow::bail!(
+        "세션 ID를 지정하거나 세션 디렉터리에서 실행하세요.\n\
+         사용법: sparsehive <command> [session-id]"
+    )
 }

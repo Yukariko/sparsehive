@@ -1,10 +1,10 @@
 mod cli;
+mod copies;
 mod error;
 mod git;
 mod metadata;
 mod session;
 mod sparse;
-mod symlink;
 mod sync_cmd;
 mod tui;
 

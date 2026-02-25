@@ -23,8 +23,8 @@ enum Command {
     List,
     /// 세션 닫기 (비활성화)
     Close {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
     },
     /// 닫힌 세션 재개
     Reopen {
@@ -33,16 +33,16 @@ enum Command {
     },
     /// 세션 삭제
     Destroy {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
         /// 미반영 변경사항이 있어도 강제 삭제
         #[arg(long)]
         force: bool,
     },
     /// TUI로 파일 선택
     Select {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
     },
     /// CLI로 파일 추가
     Add {
@@ -62,16 +62,16 @@ enum Command {
     },
     /// 파일 목록으로 일괄 적용
     Apply {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
         /// 경로 목록 파일
         #[arg(long)]
         file: String,
     },
     /// 세션 정보 조회
     Info {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
         /// JSON 형식 출력
         #[arg(long)]
         json: bool,
@@ -83,16 +83,16 @@ enum Command {
     },
     /// 세션→원본 변경사항 반영
     Sync {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
         /// 반영 전략
         #[arg(long, default_value = "merge")]
         strategy: SyncStrategy,
     },
     /// 원본→세션 변경사항 반영
     Update {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
         /// 반영 전략
         #[arg(long, default_value = "merge")]
         strategy: UpdateStrategy,
@@ -112,6 +112,13 @@ pub enum UpdateStrategy {
     Rebase,
 }
 
+fn resolve_session_id(session_id: Option<&str>) -> Result<String> {
+    if let Some(id) = session_id {
+        return Ok(id.to_string());
+    }
+    crate::session::detect_session_from_cwd()
+}
+
 impl Cli {
     pub fn parse_args() -> Self {
         <Self as Parser>::parse()
@@ -123,12 +130,19 @@ impl Cli {
                 crate::session::create(name.as_deref(), base.as_deref())
             }
             Command::List => crate::session::list(),
-            Command::Close { session_id } => crate::session::close(session_id),
+            Command::Close { session_id } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::session::close(&id)
+            }
             Command::Reopen { session_id } => crate::session::reopen(session_id),
             Command::Destroy { session_id, force } => {
-                crate::session::destroy(session_id, *force)
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::session::destroy(&id, *force)
             }
-            Command::Select { session_id } => crate::tui::select(session_id),
+            Command::Select { session_id } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::tui::select(&id)
+            }
             Command::Add { session_id, paths } => {
                 crate::sparse::add(session_id, paths)
             }
@@ -136,20 +150,28 @@ impl Cli {
                 crate::sparse::remove(session_id, paths)
             }
             Command::Apply { session_id, file } => {
-                crate::sparse::apply(session_id, file)
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::sparse::apply(&id, file)
             }
             Command::Info { session_id, json } => {
-                crate::session::info(session_id, *json)
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::session::info(&id, *json)
             }
             Command::Open { session_id } => crate::session::open(session_id),
             Command::Sync {
                 session_id,
                 strategy,
-            } => crate::sync_cmd::sync(session_id, strategy),
+            } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::sync_cmd::sync(&id, strategy)
+            }
             Command::Update {
                 session_id,
                 strategy,
-            } => crate::sync_cmd::update(session_id, strategy),
+            } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::sync_cmd::update(&id, strategy)
+            }
         }
     }
 }
