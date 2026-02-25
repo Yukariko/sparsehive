@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -34,6 +35,19 @@ pub struct Registry {
     pub repos: HashMap<String, String>,
 }
 
+fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    let dir = path.parent().context("유효하지 않은 파일 경로")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .context("임시 파일 생성 실패")?;
+    tmp.write_all(content.as_bytes())
+        .context("임시 파일 쓰기 실패")?;
+    tmp.flush()?;
+    tmp.persist(path)
+        .context("파일 원자적 교체 실패")?;
+    Ok(())
+}
+
 fn data_dir() -> Result<PathBuf> {
     let base = if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         PathBuf::from(xdg)
@@ -62,9 +76,8 @@ pub fn load_registry() -> Result<Registry> {
 
 pub fn save_registry(registry: &Registry) -> Result<()> {
     let path = registry_path()?;
-    fs::create_dir_all(path.parent().context("유효하지 않은 경로")?)?;
     let content = serde_json::to_string_pretty(registry)?;
-    fs::write(&path, content)?;
+    atomic_write(&path, &content)?;
     Ok(())
 }
 
@@ -142,9 +155,8 @@ pub fn load_metadata(repo_name: &str) -> Result<RepoMetadata> {
 
 pub fn save_metadata(repo_name: &str, metadata: &RepoMetadata) -> Result<()> {
     let path = metadata_path(repo_name)?;
-    fs::create_dir_all(path.parent().context("유효하지 않은 경로")?)?;
     let content = serde_json::to_string_pretty(metadata)?;
-    fs::write(&path, content)?;
+    atomic_write(&path, &content)?;
     Ok(())
 }
 
