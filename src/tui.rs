@@ -13,6 +13,7 @@ use ratatui::{
     Frame, Terminal,
 };
 use std::io;
+use std::sync::mpsc;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -45,6 +46,7 @@ struct TreeNode {
     expanded: bool,
     selected: CheckState,
     origin: FileOrigin,
+    modified: bool,
 }
 
 /// One visible row in the TUI list.
@@ -57,6 +59,17 @@ struct FlatItem {
     expanded: bool,
     selected: CheckState,
     origin: FileOrigin,
+    modified: bool,
+}
+
+/// 백그라운드 스레드에서 로드한 데이터
+struct LoadResult {
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+    ignored: Vec<String>,
+    current_patterns: Vec<String>,
+    existing_symlinks: Vec<String>,
+    session_status: String,
 }
 
 struct App {
@@ -67,9 +80,9 @@ struct App {
     scroll_offset: usize,
     search_mode: bool,
     search_query: String,
-    should_apply: bool,
     should_quit: bool,
     session_id: String,
+    loading: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -90,15 +103,26 @@ fn build_tree(paths: &[(String, FileOrigin)]) -> (Vec<TreeNode>, usize) {
         expanded: true,
         selected: CheckState::Unchecked,
         origin: FileOrigin::Tracked,
+        modified: false,
     });
 
     for (file_path, origin) in paths {
-        let parts: Vec<&str> = file_path.split('/').collect();
+        // trailing slash 처리: 디렉터리 엔트리일 수 있음
+        let is_dir_entry = file_path.ends_with('/');
+        let file_path = file_path.trim_end_matches('/');
+        if file_path.is_empty() {
+            continue;
+        }
+
+        let parts: Vec<&str> = file_path.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty() {
+            continue;
+        }
         let mut current = root_idx;
 
         for (i, part) in parts.iter().enumerate() {
             let is_last = i == parts.len() - 1;
-            let is_dir = !is_last;
+            let is_dir = !is_last || is_dir_entry;
 
             // Build the full path for this component
             let node_path = parts[..=i].join("/");
@@ -111,6 +135,10 @@ fn build_tree(paths: &[(String, FileOrigin)]) -> (Vec<TreeNode>, usize) {
                 .copied();
 
             if let Some(idx) = existing {
+                // 기존 노드가 파일인데 디렉터리로 사용되는 경우 디렉터리로 승격
+                if is_dir && !arena[idx].is_dir {
+                    arena[idx].is_dir = true;
+                }
                 current = idx;
             } else {
                 let idx = arena.len();
@@ -123,6 +151,7 @@ fn build_tree(paths: &[(String, FileOrigin)]) -> (Vec<TreeNode>, usize) {
                     expanded: false,
                     selected: CheckState::Unchecked,
                     origin: if is_last { *origin } else { FileOrigin::Tracked },
+                    modified: false,
                 });
                 arena[current].children.push(idx);
                 current = idx;
@@ -196,15 +225,15 @@ fn mark_symlinked_files(arena: &mut Vec<TreeNode>, root: usize, symlink_paths: &
     let path_set: std::collections::HashSet<&str> =
         symlink_paths.iter().map(|s| s.as_str()).collect();
 
-    for i in 0..arena.len() {
+    for (i, node) in arena.iter_mut().enumerate() {
         if i == root {
             continue;
         }
-        if arena[i].children.is_empty()
-            && (arena[i].origin == FileOrigin::Untracked || arena[i].origin == FileOrigin::Ignored)
-            && path_set.contains(arena[i].path.as_str())
+        if node.children.is_empty()
+            && (node.origin == FileOrigin::Untracked || node.origin == FileOrigin::Ignored)
+            && path_set.contains(node.path.as_str())
         {
-            arena[i].selected = CheckState::Checked;
+            node.selected = CheckState::Checked;
         }
     }
 
@@ -257,6 +286,45 @@ fn propagate_check_state(arena: &mut Vec<TreeNode>, idx: usize) -> CheckState {
     };
 
     arena[idx].selected
+}
+
+// ---------------------------------------------------------------------------
+// Modified/staged 파일 마킹
+// ---------------------------------------------------------------------------
+
+/// git status --short 출력에서 수정/스테이지된 파일 경로 추출
+fn parse_status(status: &str) -> Vec<String> {
+    status
+        .lines()
+        .filter_map(|l| l.get(3..))
+        .map(|s| {
+            let path = s.trim();
+            // 리네임 처리: "old -> new"
+            match path.rsplit_once(" -> ") {
+                Some((_old, new)) => new.to_string(),
+                None => path.to_string(),
+            }
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// 수정된 파일에 modified 플래그 설정
+fn mark_modified_files(arena: &mut [TreeNode], root: usize, modified_paths: &[String]) {
+    if modified_paths.is_empty() {
+        return;
+    }
+    let path_set: std::collections::HashSet<&str> =
+        modified_paths.iter().map(|s| s.as_str()).collect();
+
+    for (i, node) in arena.iter_mut().enumerate() {
+        if i == root {
+            continue;
+        }
+        if !node.is_dir && path_set.contains(node.path.as_str()) {
+            node.modified = true;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +389,7 @@ fn flatten_node(arena: &[TreeNode], idx: usize, depth: usize, items: &mut Vec<Fl
         expanded: node.expanded,
         selected: node.selected,
         origin: node.origin,
+        modified: node.modified,
     });
 
     if node.is_dir && node.expanded {
@@ -349,6 +418,7 @@ fn flatten_node_filtered(
         expanded: true, // Always show expanded in search
         selected: node.selected,
         origin: node.origin,
+        modified: node.modified,
     });
 
     if node.is_dir {
@@ -377,6 +447,10 @@ fn toggle_selection(arena: &mut Vec<TreeNode>, idx: usize, root: usize) {
 }
 
 fn set_recursive(arena: &mut Vec<TreeNode>, idx: usize, state: CheckState) {
+    // modified 파일은 선택 해제 불가 (데이터 손실 방지)
+    if state == CheckState::Unchecked && arena[idx].modified {
+        return;
+    }
     arena[idx].selected = state;
     let children: Vec<usize> = arena[idx].children.clone();
     for child in children {
@@ -507,6 +581,16 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
 // ---------------------------------------------------------------------------
 
 fn ui(frame: &mut Frame, app: &App) {
+    // 로딩 중일 때 로딩 화면 표시
+    if app.loading {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(format!(" sparsehive select: {} ", app.session_id));
+        let loading = Paragraph::new("\n  파일 목록 로딩 중...").block(block);
+        frame.render_widget(loading, frame.area());
+        return;
+    }
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(3), Constraint::Length(1)])
@@ -550,11 +634,17 @@ fn ui(frame: &mut Frame, app: &App) {
             let display_name = if item.is_dir {
                 format!("{}/", item.name)
             } else {
+                let mut name = item.name.clone();
                 match item.origin {
-                    FileOrigin::Tracked => item.name.clone(),
-                    FileOrigin::Untracked => format!("{} [U]", item.name),
-                    FileOrigin::Ignored => format!("{} [I]", item.name),
+                    FileOrigin::Tracked => {
+                        if item.modified {
+                            name = format!("{} [M]", name);
+                        }
+                    }
+                    FileOrigin::Untracked => name = format!("{} [U]", name),
+                    FileOrigin::Ignored => name = format!("{} [I]", name),
                 }
+                name
             };
 
             let text = format!("{}{}{} {}", indent, arrow, check, display_name);
@@ -567,10 +657,11 @@ fn ui(frame: &mut Frame, app: &App) {
             } else if item.is_dir {
                 Style::default().fg(Color::Blue)
             } else {
-                match item.origin {
-                    FileOrigin::Tracked => Style::default(),
-                    FileOrigin::Untracked => Style::default().fg(Color::Yellow),
-                    FileOrigin::Ignored => Style::default().fg(Color::DarkGray),
+                match (item.origin, item.modified) {
+                    (FileOrigin::Tracked, true) => Style::default().fg(Color::Green),
+                    (FileOrigin::Tracked, false) => Style::default(),
+                    (FileOrigin::Untracked, _) => Style::default().fg(Color::Yellow),
+                    (FileOrigin::Ignored, _) => Style::default().fg(Color::DarkGray),
                 }
             };
 
@@ -594,7 +685,7 @@ fn ui(frame: &mut Frame, app: &App) {
             "[0/0]".to_string()
         };
         format!(
-            " {pos}  \u{2191}\u{2193}/jk:\u{c774}\u{b3d9}  Space:\u{c120}\u{d0dd}  Enter:\u{c5f4}\u{ae30}/\u{b2eb}\u{ae30}  /:\u{ac80}\u{c0c9}  a:\u{c801}\u{c6a9}  q:\u{ce58}\u{c18c} "
+            " {pos}  \u{2191}\u{2193}/jk:\u{c774}\u{b3d9}  Space:\u{c120}\u{d0dd}  Enter:\u{c5f4}\u{ae30}/\u{b2eb}\u{ae30}  /:\u{ac80}\u{c0c9}  q:\u{c885}\u{b8cc} "
         )
     };
 
@@ -610,7 +701,7 @@ fn ui(frame: &mut Frame, app: &App) {
 // ---------------------------------------------------------------------------
 
 fn handle_events(app: &mut App) -> Result<bool> {
-    if !event::poll(Duration::from_millis(250))? {
+    if !event::poll(Duration::from_millis(100))? {
         return Ok(false);
     }
 
@@ -620,21 +711,24 @@ fn handle_events(app: &mut App) -> Result<bool> {
             return Ok(false);
         }
 
+        // 로딩 중에는 q/Esc로만 종료 가능
+        if app.loading {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => {
+                    app.should_quit = true;
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            }
+        }
+
         if app.search_mode {
             return handle_search_key(app, key.code);
         }
 
         match key.code {
-            KeyCode::Char('q') => {
+            KeyCode::Char('q') | KeyCode::Esc => {
                 app.should_quit = true;
-                return Ok(true);
-            }
-            KeyCode::Esc => {
-                app.should_quit = true;
-                return Ok(true);
-            }
-            KeyCode::Char('a') => {
-                app.should_apply = true;
                 return Ok(true);
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -747,81 +841,112 @@ fn refresh_flat_list(app: &mut App) {
 }
 
 // ---------------------------------------------------------------------------
-// Public entry point
+// 백그라운드 로딩 후 트리 초기화
 // ---------------------------------------------------------------------------
 
-pub fn select(session_id: &str) -> Result<()> {
-    let (git, _repo_name, session) = crate::session::get_active_session(session_id)?;
-
-    // 1. 세 가지 파일 목록 수집
-    let tracked = git.ls_tree("HEAD")?;
-    let untracked = git.ls_untracked()?;
-    let ignored = git.ls_ignored()?;
-
-    // 2. origin 태깅 및 중복 제거하여 병합
+fn initialize_tree(app: &mut App, data: LoadResult) {
     let mut all_files: Vec<(String, FileOrigin)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    for f in tracked {
+    for f in data.tracked {
         if seen.insert(f.clone()) {
             all_files.push((f, FileOrigin::Tracked));
         }
     }
-    for f in untracked {
+    for f in data.untracked {
         if seen.insert(f.clone()) {
             all_files.push((f, FileOrigin::Untracked));
         }
     }
-    for f in ignored {
+    for f in data.ignored {
         if seen.insert(f.clone()) {
             all_files.push((f, FileOrigin::Ignored));
         }
     }
 
     if all_files.is_empty() {
-        println!("저장소에 파일이 없습니다.");
-        return Ok(());
+        app.loading = false;
+        return;
     }
 
-    // 3. 트리 구축
     let (mut arena, root) = build_tree(&all_files);
 
-    // 4. 기존 sparse-checkout 패턴으로 tracked 파일 마킹
-    let current_patterns = git.sparse_checkout_list(&session.session_dir).unwrap_or_default();
-    mark_current_patterns(&mut arena, root, &current_patterns);
+    // 기존 sparse-checkout 패턴으로 tracked 파일 마킹
+    mark_current_patterns(&mut arena, root, &data.current_patterns);
 
-    // 5. 기존 symlink로 untracked/ignored 파일 마킹
-    let existing_symlinks = crate::symlink::find_symlinks(&session.session_dir)?;
-    mark_symlinked_files(&mut arena, root, &existing_symlinks);
+    // 기존 symlink로 untracked/ignored 파일 마킹
+    mark_symlinked_files(&mut arena, root, &data.existing_symlinks);
 
-    // Expand root's direct children (top-level dirs) for better initial view
-    for &child in &arena[root].children.clone() {
-        if arena[child].is_dir {
-            arena[child].expanded = true;
-        }
-    }
+    // 세션 worktree의 modified/staged 파일 마킹
+    let modified_files = parse_status(&data.session_status);
+    mark_modified_files(&mut arena, root, &modified_files);
 
-    // Build initial flat list
+    // 디렉터리는 모두 접힌 상태 유지 (item 3)
+    // (build_tree에서 expanded: false로 초기화하므로 추가 작업 불필요)
+
     let flat_items = build_flat_list(&arena, root, "");
 
+    app.arena = arena;
+    app.root = root;
+    app.flat_items = flat_items;
+    app.loading = false;
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+pub fn select(session_id: &str) -> Result<()> {
+    let (git, _repo_name, session) = crate::session::get_active_session(session_id)?;
+
+    // 백그라운드 파일 로딩 (item 4)
+    let repo_path = git.repo_path().to_path_buf();
+    let session_dir = session.session_dir.clone();
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let bg_git = crate::git::Git::new(&repo_path);
+
+        // ls-files --cached로 staged-but-uncommitted 파일도 포함 (item 5)
+        let tracked = bg_git.ls_cached().unwrap_or_default();
+        let untracked = bg_git.ls_untracked().unwrap_or_default();
+        let ignored = bg_git.ls_ignored().unwrap_or_default();
+        let current_patterns = bg_git
+            .sparse_checkout_list(&session_dir)
+            .unwrap_or_default();
+        let existing_symlinks =
+            crate::symlink::find_symlinks(&session_dir).unwrap_or_default();
+        // 세션 worktree의 수정 상태 (item 2)
+        let session_status = bg_git.status_short(&session_dir).unwrap_or_default();
+
+        let _ = tx.send(LoadResult {
+            tracked,
+            untracked,
+            ignored,
+            current_patterns,
+            existing_symlinks,
+            session_status,
+        });
+    });
+
     let mut app = App {
-        arena,
-        root,
-        flat_items,
+        arena: Vec::new(),
+        root: 0,
+        flat_items: Vec::new(),
         cursor: 0,
         scroll_offset: 0,
         search_mode: false,
         search_query: String::new(),
-        should_apply: false,
         should_quit: false,
         session_id: session_id.to_string(),
+        loading: true,
     };
 
     // Setup terminal
     let mut terminal = setup_terminal()?;
 
     // Main loop
-    let result = run_loop(&mut terminal, &mut app);
+    let result = run_loop(&mut terminal, &mut app, rx);
 
     // Always restore terminal
     let restore_result = restore_terminal(&mut terminal);
@@ -830,9 +955,18 @@ pub fn select(session_id: &str) -> Result<()> {
     result?;
     restore_result?;
 
-    // Apply if user confirmed
-    if app.should_apply {
+    // 종료 시 항상 적용 (item 1)
+    if !app.arena.is_empty() {
         let (patterns, symlink_paths) = collect_patterns_and_symlinks(&app.arena, app.root);
+
+        // 선택 항목이 없으면 적용하지 않음
+        if patterns.len() == 1 && patterns[0] == "!/*" && symlink_paths.is_empty() {
+            println!("선택된 항목이 없습니다. 변경사항을 적용하지 않습니다.");
+            return Ok(());
+        }
+
+        // 안전성 검사: 수정된 파일이 패턴에서 빠지면 거부
+        crate::sparse::check_untracked_safety(&git, &session, &patterns)?;
 
         // 1. tracked 파일: sparse-checkout 적용
         git.sparse_checkout_set(&session.session_dir, &patterns)?;
@@ -861,8 +995,6 @@ pub fn select(session_id: &str) -> Result<()> {
         for p in &symlink_paths {
             println!("  {p} [symlink]");
         }
-    } else {
-        println!("취소되었습니다.");
     }
 
     Ok(())
@@ -871,12 +1003,25 @@ pub fn select(session_id: &str) -> Result<()> {
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
+    rx: mpsc::Receiver<LoadResult>,
 ) -> Result<()> {
     loop {
+        // 백그라운드 로딩 완료 확인
+        if app.loading {
+            match rx.try_recv() {
+                Ok(data) => initialize_tree(app, data),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // 백그라운드 스레드가 비정상 종료됨
+                    app.loading = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {} // 아직 로딩 중
+            }
+        }
+
         terminal.draw(|frame| ui(frame, app))?;
 
         let should_exit = handle_events(app)?;
-        if should_exit || app.should_quit || app.should_apply {
+        if should_exit || app.should_quit {
             break;
         }
     }

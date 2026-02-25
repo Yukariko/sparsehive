@@ -173,7 +173,7 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
 }
 
 /// 패턴 재적용 전 untracked/modified 파일이 패턴에 포함되지 않으면 거부
-fn check_untracked_safety(
+pub(crate) fn check_untracked_safety(
     git: &crate::git::Git,
     sess: &crate::metadata::SessionMeta,
     new_patterns: &[String],

@@ -178,6 +178,12 @@ impl Git {
         Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
     }
 
+    /// 원본 저장소의 인덱스에 있는 모든 파일 목록 반환 (committed + staged)
+    pub fn ls_cached(&self) -> Result<Vec<String>> {
+        let output = self.run(&["ls-files", "--cached"])?;
+        Ok(output.lines().filter(|l| !l.is_empty()).map(|l| l.to_string()).collect())
+    }
+
     /// 원본 저장소에서 untracked 파일 목록 반환 (gitignore에 해당하지 않는 것만)
     pub fn ls_untracked(&self) -> Result<Vec<String>> {
         let output = self.run(&["ls-files", "--others", "--exclude-standard"])?;
