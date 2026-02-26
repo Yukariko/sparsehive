@@ -145,7 +145,7 @@ fn test_close_and_reopen() {
 
     // Operations on closed session should fail
     env.cmd()
-        .args(["add", "sess1", "src/"])
+        .args(["add", "--session-id", "sess1", "src/"])
         .assert()
         .failure();
 
@@ -166,7 +166,7 @@ fn test_add_and_remove_patterns() {
 
     // Add patterns
     env.cmd()
-        .args(["add", "sparse-test", "src/", "README.md"])
+        .args(["add", "--session-id", "sparse-test", "src/", "README.md"])
         .assert()
         .success()
         .stdout(contains("노출 목록에 추가 완료"));
@@ -180,7 +180,7 @@ fn test_add_and_remove_patterns() {
 
     // Remove a pattern
     env.cmd()
-        .args(["remove", "sparse-test", "README.md"])
+        .args(["remove", "--session-id", "sparse-test", "README.md"])
         .assert()
         .success()
         .stdout(contains("노출 목록에서 제거 완료"));
@@ -316,7 +316,7 @@ fn test_add_untracked_file_creates_copy() {
     env.create_untracked_file("notes.txt", "hello");
 
     env.cmd()
-        .args(["add", "copy-test", "notes.txt"])
+        .args(["add", "--session-id", "copy-test", "notes.txt"])
         .assert()
         .success()
         .stdout(contains("노출 목록에 추가 완료"));
@@ -338,12 +338,12 @@ fn test_remove_copied_file() {
 
     env.create_untracked_file("temp.txt", "temp");
     env.cmd()
-        .args(["add", "rm-copy", "temp.txt"])
+        .args(["add", "--session-id", "rm-copy", "temp.txt"])
         .assert()
         .success();
 
     env.cmd()
-        .args(["remove", "rm-copy", "temp.txt"])
+        .args(["remove", "--session-id", "rm-copy", "temp.txt"])
         .assert()
         .success()
         .stdout(contains("노출 목록에서 제거 완료"));
@@ -362,7 +362,7 @@ fn test_destroy_cleans_copies() {
 
     env.create_untracked_file("extra.txt", "extra");
     env.cmd()
-        .args(["add", "destroy-sym", "extra.txt"])
+        .args(["add", "--session-id", "destroy-sym", "extra.txt"])
         .assert()
         .success();
 
@@ -388,7 +388,7 @@ fn test_add_mixed_tracked_and_untracked() {
     env.create_untracked_file("scratch.txt", "scratch");
 
     env.cmd()
-        .args(["add", "mixed-test", "src/main.rs", "scratch.txt"])
+        .args(["add", "--session-id", "mixed-test", "src/main.rs", "scratch.txt"])
         .assert()
         .success();
 
@@ -409,7 +409,7 @@ fn test_add_ignored_file_creates_copy() {
     env.create_ignored_file("build.log", "build output");
 
     env.cmd()
-        .args(["add", "ignored-test", "build.log"])
+        .args(["add", "--session-id", "ignored-test", "build.log"])
         .assert()
         .success()
         .stdout(contains("노출 목록에 추가 완료"));
@@ -467,7 +467,7 @@ fn test_add_copies_unstaged_modifications() {
 
     // 세션에 파일 추가
     env.cmd()
-        .args(["add", "unstaged-mod", "src/main.rs"])
+        .args(["add", "--session-id", "unstaged-mod", "src/main.rs"])
         .assert()
         .success();
 
@@ -499,7 +499,7 @@ fn test_add_copies_staged_modifications() {
 
     // 세션에 파일 추가
     env.cmd()
-        .args(["add", "staged-mod", "src/main.rs"])
+        .args(["add", "--session-id", "staged-mod", "src/main.rs"])
         .assert()
         .success();
 
@@ -519,7 +519,7 @@ fn test_add_preserves_session_modifications() {
 
     // 먼저 파일을 세션에 추가
     env.cmd()
-        .args(["add", "preserve-mod", "src/main.rs"])
+        .args(["add", "--session-id", "preserve-mod", "src/main.rs"])
         .assert()
         .success();
 
@@ -541,7 +541,7 @@ fn test_add_preserves_session_modifications() {
 
     // 같은 파일을 다시 add (패턴 재적용)
     env.cmd()
-        .args(["add", "preserve-mod", "src/lib.rs"])
+        .args(["add", "--session-id", "preserve-mod", "src/lib.rs"])
         .assert()
         .success();
 
@@ -598,7 +598,7 @@ fn test_add_path_traversal_rejected() {
 
     // path traversal 시도는 거부되어야 함
     env.cmd()
-        .args(["add", "traversal-test", "../../../etc/passwd"])
+        .args(["add", "--session-id", "traversal-test", "../../../etc/passwd"])
         .assert()
         .failure();
 }

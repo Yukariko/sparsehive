@@ -103,18 +103,23 @@ pub fn create(name: Option<&str>, base: Option<&str>, files: Option<&[String]>, 
     meta.sessions.push(session);
     metadata::save_metadata(&repo_name, &meta)?;
 
-    // --files 옵션: 생성 직후 파일 추가
+    // --files 옵션: 생성 직후 파일 추가 (출력은 create의 JSON에 통합)
+    let mut added_files: Option<&[String]> = None;
     if let Some(file_paths) = files {
         if !file_paths.is_empty() {
-            crate::sparse::add(&session_id, file_paths, json)?;
+            crate::sparse::add_inner(&session_id, file_paths)?;
+            added_files = Some(file_paths);
         }
     }
 
     if json {
-        let value = serde_json::json!({
+        let mut value = serde_json::json!({
             "session_id": session_id,
             "session_dir": session_dir.to_string_lossy(),
         });
+        if let Some(files) = added_files {
+            value["files_added"] = serde_json::json!(files);
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!("세션 생성 완료: {session_id}");

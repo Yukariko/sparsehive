@@ -5,6 +5,22 @@ use crate::error::SparsehiveError;
 use crate::session;
 
 pub fn add(session_id: &str, paths: &[String], json: bool) -> Result<()> {
+    add_inner(session_id, paths)?;
+
+    if json {
+        let value = serde_json::json!({"added": paths});
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("노출 목록에 추가 완료:");
+        for p in paths {
+            println!("  + {p}");
+        }
+    }
+    Ok(())
+}
+
+/// add 핵심 로직. 출력 없이 파일만 추가한다. create --files 에서 호출.
+pub(crate) fn add_inner(session_id: &str, paths: &[String]) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
     // 경로 검증: 절대 경로 및 path traversal 방지
@@ -53,15 +69,6 @@ pub fn add(session_id: &str, paths: &[String], json: bool) -> Result<()> {
     // Item 2: 원본 저장소 수정 내용을 세션에 반영
     copy_repo_modifications(&git, &sess)?;
 
-    if json {
-        let value = serde_json::json!({"added": paths});
-        println!("{}", serde_json::to_string_pretty(&value)?);
-    } else {
-        println!("노출 목록에 추가 완료:");
-        for p in paths {
-            println!("  + {p}");
-        }
-    }
     Ok(())
 }
 
@@ -341,9 +348,9 @@ pub(crate) fn copy_repo_modifications(
     }
 
     if !copied.is_empty() {
-        println!("원본 수정 내용 반영 ({} 개):", copied.len());
+        eprintln!("원본 수정 내용 반영 ({} 개):", copied.len());
         for f in &copied {
-            println!("  {f}");
+            eprintln!("  {f}");
         }
     }
 

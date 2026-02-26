@@ -52,16 +52,18 @@ enum Command {
     },
     /// CLI로 파일 추가
     Add {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        #[arg(long)]
+        session_id: Option<String>,
         /// 추가할 경로/패턴
         #[arg(required = true)]
         paths: Vec<String>,
     },
     /// CLI로 파일 제거
     Remove {
-        /// 세션 ID
-        session_id: String,
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        #[arg(long)]
+        session_id: Option<String>,
         /// 제거할 경로/패턴
         #[arg(required = true)]
         paths: Vec<String>,
@@ -168,10 +170,12 @@ impl Cli {
                 crate::tui::select(&id)
             }
             Command::Add { session_id, paths } => {
-                crate::sparse::add(session_id, paths, self.json)
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::sparse::add(&id, paths, self.json)
             }
             Command::Remove { session_id, paths } => {
-                crate::sparse::remove(session_id, paths, self.json)
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::sparse::remove(&id, paths, self.json)
             }
             Command::Import { session_id, file } => {
                 let id = resolve_session_id(session_id.as_deref())?;
