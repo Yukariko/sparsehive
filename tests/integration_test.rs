@@ -284,7 +284,7 @@ fn test_apply_from_file() {
 
     env.cmd()
         .args([
-            "apply",
+            "import",
             "apply-test",
             "--file",
             list_file.to_str().unwrap(),
@@ -436,7 +436,7 @@ fn test_apply_mixed_tracked_and_untracked_file() {
     fs::write(&list_file, "src/\nnotes.txt\n").unwrap();
 
     env.cmd()
-        .args(["apply", "apply-mix", "--file", list_file.to_str().unwrap()])
+        .args(["import", "apply-mix", "--file", list_file.to_str().unwrap()])
         .assert()
         .success();
 
@@ -571,7 +571,7 @@ fn test_apply_copies_repo_modifications() {
 
     env.cmd()
         .args([
-            "apply",
+            "import",
             "apply-mod",
             "--file",
             list_file.to_str().unwrap(),

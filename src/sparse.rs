@@ -4,8 +4,13 @@ use std::fs;
 use crate::error::SparsehiveError;
 use crate::session;
 
-pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
+pub fn add(session_id: &str, paths: &[String], json: bool) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
+
+    // 경로 검증: 절대 경로 및 path traversal 방지
+    for p in paths {
+        validate_pattern_path(p)?;
+    }
 
     // 파일 origin 분류를 위한 tracked 파일 목록
     let tracked_files: std::collections::HashSet<String> =
@@ -48,14 +53,19 @@ pub fn add(session_id: &str, paths: &[String]) -> Result<()> {
     // Item 2: 원본 저장소 수정 내용을 세션에 반영
     copy_repo_modifications(&git, &sess)?;
 
-    println!("노출 목록에 추가 완료:");
-    for p in paths {
-        println!("  + {p}");
+    if json {
+        let value = serde_json::json!({"added": paths});
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("노출 목록에 추가 완료:");
+        for p in paths {
+            println!("  + {p}");
+        }
     }
     Ok(())
 }
 
-pub fn remove(session_id: &str, paths: &[String]) -> Result<()> {
+pub fn remove(session_id: &str, paths: &[String], json: bool) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
     // 입력 경로를 sparse-checkout 패턴 / 복사 파일로 분류
@@ -107,21 +117,41 @@ pub fn remove(session_id: &str, paths: &[String]) -> Result<()> {
     }
 
     if !any_removed {
-        println!("제거할 패턴이 현재 노출 목록에 없습니다.");
+        if json {
+            println!("{}", serde_json::json!({"removed": []}));
+        } else {
+            println!("제거할 패턴이 현재 노출 목록에 없습니다.");
+        }
         return Ok(());
     }
 
-    println!("노출 목록에서 제거 완료:");
-    for p in paths {
-        println!("  - {p}");
+    if json {
+        let value = serde_json::json!({"removed": paths});
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("노출 목록에서 제거 완료:");
+        for p in paths {
+            println!("  - {p}");
+        }
     }
     Ok(())
 }
 
-pub fn apply(session_id: &str, file: &str) -> Result<()> {
+pub fn import(session_id: &str, file: &str, json: bool) -> Result<()> {
     let (git, _repo_name, sess) = session::get_active_session(session_id)?;
 
-    let content = fs::read_to_string(file)?;
+    let content = if file == "-" {
+        use std::io::Read;
+        const MAX_STDIN_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
+        let mut buf = String::new();
+        std::io::stdin().lock().take(MAX_STDIN_SIZE).read_to_string(&mut buf)?;
+        if buf.len() as u64 >= MAX_STDIN_SIZE {
+            bail!("stdin 입력이 최대 크기 (10 MB)를 초과했습니다.");
+        }
+        buf
+    } else {
+        fs::read_to_string(file)?
+    };
     let all_patterns: Vec<String> = content
         .lines()
         .map(|l| l.trim())
@@ -137,6 +167,13 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
 
     if all_patterns.is_empty() {
         bail!("파일에 유효한 패턴이 없습니다: {file}");
+    }
+
+    // 경로 검증: 절대 경로 및 path traversal 방지
+    for p in &all_patterns {
+        if !p.starts_with('!') {
+            validate_pattern_path(p)?;
+        }
     }
 
     // tracked / non-tracked 분류
@@ -176,12 +213,21 @@ pub fn apply(session_id: &str, file: &str) -> Result<()> {
     copy_repo_modifications(&git, &sess)?;
 
     let total = sparse_patterns.len() + copy_paths.len();
-    println!("파일 목록 적용 완료 ({total} 패턴):");
-    for p in &sparse_patterns {
-        println!("  {p}");
-    }
-    for p in &copy_paths {
-        println!("  {p} [copy]");
+    if json {
+        let value = serde_json::json!({
+            "patterns": sparse_patterns,
+            "copies": copy_paths,
+            "total": total,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("파일 목록 적용 완료 ({total} 패턴):");
+        for p in &sparse_patterns {
+            println!("  {p}");
+        }
+        for p in &copy_paths {
+            println!("  {p} [copy]");
+        }
     }
     Ok(())
 }
@@ -301,5 +347,42 @@ pub(crate) fn copy_repo_modifications(
         }
     }
 
+    Ok(())
+}
+
+pub fn export(session_id: &str, json: bool) -> Result<()> {
+    let (git, _repo_name, sess) = session::get_active_session(session_id)?;
+
+    let patterns = git.sparse_checkout_list(&sess.session_dir)?;
+    let copies = crate::copies::find_copies(&sess.session_dir)?;
+
+    if json {
+        let tracked: Vec<&String> = patterns.iter().filter(|p| p.as_str() != "!/*").collect();
+        let value = serde_json::json!({
+            "patterns": tracked,
+            "copies": copies,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        for p in &patterns {
+            if p != "!/*" {
+                println!("{p}");
+            }
+        }
+        for c in &copies {
+            println!("{c}");
+        }
+    }
+
+    Ok(())
+}
+
+/// 패턴 경로에 절대 경로나 path traversal(`..`)이 포함되지 않았는지 검증
+fn validate_pattern_path(path: &str) -> Result<()> {
+    if path.starts_with('/') || path.contains("..") {
+        bail!(
+            "허용되지 않는 경로입니다 (절대 경로 또는 '..' 포함): {path}"
+        );
+    }
     Ok(())
 }

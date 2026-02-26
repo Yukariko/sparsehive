@@ -4,6 +4,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "sparsehive", about = "AI agent session manager with git worktree + sparse-checkout")]
 pub struct Cli {
+    /// JSON 형식 출력
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -18,6 +21,9 @@ enum Command {
         /// base branch (미지정 시 HEAD)
         #[arg(long)]
         base: Option<String>,
+        /// 생성 후 바로 추가할 파일 경로
+        #[arg(long = "files", value_delimiter = ',')]
+        files: Option<Vec<String>>,
     },
     /// 세션 목록 조회
     List,
@@ -60,21 +66,28 @@ enum Command {
         #[arg(required = true)]
         paths: Vec<String>,
     },
-    /// 파일 목록으로 일괄 적용
-    Apply {
+    /// 파일 목록으로 일괄 적용 (전체 교체)
+    Import {
         /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
         session_id: Option<String>,
-        /// 경로 목록 파일
+        /// 경로 목록 파일 ("-"이면 stdin에서 읽기)
         #[arg(long)]
         file: String,
+    },
+    /// 현재 세션의 파일 목록 내보내기
+    Export {
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
     },
     /// 세션 정보 조회
     Info {
         /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
         session_id: Option<String>,
-        /// JSON 형식 출력
-        #[arg(long)]
-        json: bool,
+    },
+    /// 세션 상태 요약
+    Status {
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
     },
     /// 세션 디렉터리에서 셸 열기
     Open {
@@ -88,6 +101,9 @@ enum Command {
         /// 반영 전략
         #[arg(long, default_value = "merge")]
         strategy: SyncStrategy,
+        /// 확인 프롬프트 없이 바로 실행
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
     /// 원본→세션 변경사항 반영
     Update {
@@ -96,6 +112,14 @@ enum Command {
         /// 반영 전략
         #[arg(long, default_value = "merge")]
         strategy: UpdateStrategy,
+        /// 확인 프롬프트 없이 바로 실행
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// 세션과 base branch 간 변경사항 조회
+    Diff {
+        /// 세션 ID (미지정 시 현재 세션 디렉터리에서 자동 인식)
+        session_id: Option<String>,
     },
 }
 
@@ -126,51 +150,65 @@ impl Cli {
 
     pub fn run(&self) -> Result<()> {
         match &self.command {
-            Command::Create { name, base } => {
-                crate::session::create(name.as_deref(), base.as_deref())
+            Command::Create { name, base, files } => {
+                crate::session::create(name.as_deref(), base.as_deref(), files.as_deref(), self.json)
             }
-            Command::List => crate::session::list(),
+            Command::List => crate::session::list(self.json),
             Command::Close { session_id } => {
                 let id = resolve_session_id(session_id.as_deref())?;
-                crate::session::close(&id)
+                crate::session::close(&id, self.json)
             }
-            Command::Reopen { session_id } => crate::session::reopen(session_id),
+            Command::Reopen { session_id } => crate::session::reopen(session_id, self.json),
             Command::Destroy { session_id, force } => {
                 let id = resolve_session_id(session_id.as_deref())?;
-                crate::session::destroy(&id, *force)
+                crate::session::destroy(&id, *force, self.json)
             }
             Command::Select { session_id } => {
                 let id = resolve_session_id(session_id.as_deref())?;
                 crate::tui::select(&id)
             }
             Command::Add { session_id, paths } => {
-                crate::sparse::add(session_id, paths)
+                crate::sparse::add(session_id, paths, self.json)
             }
             Command::Remove { session_id, paths } => {
-                crate::sparse::remove(session_id, paths)
+                crate::sparse::remove(session_id, paths, self.json)
             }
-            Command::Apply { session_id, file } => {
+            Command::Import { session_id, file } => {
                 let id = resolve_session_id(session_id.as_deref())?;
-                crate::sparse::apply(&id, file)
+                crate::sparse::import(&id, file, self.json)
             }
-            Command::Info { session_id, json } => {
+            Command::Export { session_id } => {
                 let id = resolve_session_id(session_id.as_deref())?;
-                crate::session::info(&id, *json)
+                crate::sparse::export(&id, self.json)
+            }
+            Command::Info { session_id } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::session::info(&id, self.json)
+            }
+            Command::Status { session_id } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::session::status(&id, self.json)
             }
             Command::Open { session_id } => crate::session::open(session_id),
             Command::Sync {
                 session_id,
                 strategy,
+                yes,
             } => {
                 let id = resolve_session_id(session_id.as_deref())?;
-                crate::sync_cmd::sync(&id, strategy)
+                crate::sync_cmd::sync(&id, strategy, *yes, self.json)
             }
             Command::Update {
                 session_id,
                 strategy,
+                yes,
             } => {
                 let id = resolve_session_id(session_id.as_deref())?;
-                crate::sync_cmd::update(&id, strategy)
+                crate::sync_cmd::update(&id, strategy, *yes, self.json)
+            }
+            Command::Diff { session_id } => {
+                let id = resolve_session_id(session_id.as_deref())?;
+                crate::session::diff(&id, self.json)
             }
         }
     }

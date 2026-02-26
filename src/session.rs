@@ -7,7 +7,7 @@ use crate::metadata::{
     self, RepoMetadata, SessionMeta, SessionStatus,
 };
 
-pub fn create(name: Option<&str>, base: Option<&str>) -> Result<()> {
+pub fn create(name: Option<&str>, base: Option<&str>, files: Option<&[String]>, json: bool) -> Result<()> {
     Git::check_git_version()?;
     let git = Git::from_current_dir()?;
     let repo_path = git.repo_path().to_path_buf();
@@ -28,8 +28,9 @@ pub fn create(name: Option<&str>, base: Option<&str>) -> Result<()> {
         || session_id.contains('\\')
         || session_id.contains("..")
         || session_id.starts_with('.')
+        || session_id.starts_with('-')
     {
-        bail!("유효하지 않은 세션 ID입니다 (경로 구분자, '..', '.'으로 시작하는 이름은 사용 불가): {session_id}");
+        bail!("유효하지 않은 세션 ID입니다 (경로 구분자, '..', '.' 또는 '-'로 시작하는 이름은 사용 불가): {session_id}");
     }
 
     // 중복 확인
@@ -102,16 +103,50 @@ pub fn create(name: Option<&str>, base: Option<&str>) -> Result<()> {
     meta.sessions.push(session);
     metadata::save_metadata(&repo_name, &meta)?;
 
-    println!("세션 생성 완료: {session_id}");
-    println!("세션 디렉터리: {}", session_dir.display());
+    // --files 옵션: 생성 직후 파일 추가
+    if let Some(file_paths) = files {
+        if !file_paths.is_empty() {
+            crate::sparse::add(&session_id, file_paths, json)?;
+        }
+    }
+
+    if json {
+        let value = serde_json::json!({
+            "session_id": session_id,
+            "session_dir": session_dir.to_string_lossy(),
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("세션 생성 완료: {session_id}");
+        println!("세션 디렉터리: {}", session_dir.display());
+    }
     Ok(())
 }
 
-pub fn list() -> Result<()> {
+pub fn list(json: bool) -> Result<()> {
     Git::check_git_version()?;
     let git = Git::from_current_dir()?;
     let repo_name = metadata::resolve_repo_name(git.repo_path())?;
     let meta = metadata::load_metadata(&repo_name)?;
+
+    if json {
+        let sessions: Vec<serde_json::Value> = meta.sessions.iter().map(|s| {
+            let file_count = git.sparse_checkout_list(&s.session_dir)
+                .map(|p| p.iter().filter(|x| x.as_str() != "!/*").count())
+                .unwrap_or(0);
+            serde_json::json!({
+                "session_id": s.session_id,
+                "status": format!("{:?}", s.status).to_lowercase(),
+                "branch": s.branch,
+                "base_branch": s.base_branch,
+                "created_at": s.created_at.to_rfc3339(),
+                "session_dir": s.session_dir.to_string_lossy(),
+                "file_count": file_count,
+            })
+        }).collect();
+        println!("{}", serde_json::to_string_pretty(&sessions)?);
+        return Ok(());
+    }
 
     if meta.sessions.is_empty() {
         println!("등록된 세션이 없습니다.");
@@ -150,7 +185,7 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-pub fn close(session_id: &str) -> Result<()> {
+pub fn close(session_id: &str, json: bool) -> Result<()> {
     let git = Git::from_current_dir()?;
     let repo_name = metadata::resolve_repo_name(git.repo_path())?;
     let mut meta = metadata::load_metadata(&repo_name)?;
@@ -169,11 +204,15 @@ pub fn close(session_id: &str) -> Result<()> {
     }
 
     metadata::save_metadata(&repo_name, &meta)?;
-    println!("세션 닫기 완료: {session_id}");
+    if json {
+        println!("{}", serde_json::json!({"session_id": session_id, "status": "closed"}));
+    } else {
+        println!("세션 닫기 완료: {session_id}");
+    }
     Ok(())
 }
 
-pub fn reopen(session_id: &str) -> Result<()> {
+pub fn reopen(session_id: &str, json: bool) -> Result<()> {
     let git = Git::from_current_dir()?;
     let repo_name = metadata::resolve_repo_name(git.repo_path())?;
     let mut meta = metadata::load_metadata(&repo_name)?;
@@ -192,11 +231,15 @@ pub fn reopen(session_id: &str) -> Result<()> {
     }
 
     metadata::save_metadata(&repo_name, &meta)?;
-    println!("세션 재개 완료: {session_id}");
+    if json {
+        println!("{}", serde_json::json!({"session_id": session_id, "status": "active"}));
+    } else {
+        println!("세션 재개 완료: {session_id}");
+    }
     Ok(())
 }
 
-pub fn destroy(session_id: &str, force: bool) -> Result<()> {
+pub fn destroy(session_id: &str, force: bool, json: bool) -> Result<()> {
     let git = Git::from_current_dir()?;
     let repo_name = metadata::resolve_repo_name(git.repo_path())?;
     let mut meta = metadata::load_metadata(&repo_name)?;
@@ -237,7 +280,11 @@ pub fn destroy(session_id: &str, force: bool) -> Result<()> {
     meta.sessions.retain(|s| s.session_id != session_id);
     metadata::save_metadata(&repo_name, &meta)?;
 
-    println!("세션 삭제 완료: {session_id}");
+    if json {
+        println!("{}", serde_json::json!({"session_id": session_id, "destroyed": true}));
+    } else {
+        println!("세션 삭제 완료: {session_id}");
+    }
     Ok(())
 }
 
@@ -288,7 +335,7 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
         Err(_) => println!("\n노출 패턴: (조회 실패)"),
     }
 
-    // 개별 파일 목록 (item 8)
+    // 개별 파일 목록
     match git.ls_checked_out(&session.session_dir) {
         Ok(files) if !files.is_empty() => {
             println!("\n노출 파일 ({} 개):", files.len());
@@ -317,6 +364,102 @@ pub fn info(session_id: &str, json: bool) -> Result<()> {
             println!("{diff}");
         }
         _ => println!("\n변경사항: 없음"),
+    }
+
+    Ok(())
+}
+
+pub fn status(session_id: &str, json: bool) -> Result<()> {
+    let (git, _repo_name, sess) = get_active_session(session_id)
+        .or_else(|_| -> Result<(Git, String, SessionMeta)> {
+            // closed 세션도 status 조회 가능
+            let git = Git::from_current_dir()?;
+            let repo_name = metadata::resolve_repo_name(git.repo_path())?;
+            let meta = metadata::load_metadata(&repo_name)?;
+            let session = metadata::find_session(&meta, session_id)
+                .ok_or_else(|| SparsehiveError::SessionNotFound(
+                    format!("세션을 찾을 수 없습니다: {session_id}")
+                ))?
+                .clone();
+            Ok((git, repo_name, session))
+        })?;
+
+    let status_str = match sess.status {
+        SessionStatus::Active => "active",
+        SessionStatus::Closed => "closed",
+    };
+
+    let patterns = git.sparse_checkout_list(&sess.session_dir).unwrap_or_default();
+    let files_exposed = patterns.iter().filter(|p| p.as_str() != "!/*").count();
+    let copies = crate::copies::find_copies(&sess.session_dir).unwrap_or_default();
+    let uncommitted = git.has_uncommitted_changes(&sess.session_dir).unwrap_or(false);
+
+    let ahead_range = format!("{}..{}", sess.base_branch, sess.branch);
+    let ahead = git.rev_list(&ahead_range).map(|c| c.len()).unwrap_or(0);
+
+    let behind_range = format!("{}..{}", sess.branch, sess.base_branch);
+    let behind = git.rev_list(&behind_range).map(|c| c.len()).unwrap_or(0);
+
+    if json {
+        let value = serde_json::json!({
+            "session_id": sess.session_id,
+            "status": status_str,
+            "files_exposed": files_exposed,
+            "copies": copies.len(),
+            "uncommitted_changes": uncommitted,
+            "ahead_of_base": ahead,
+            "behind_base": behind,
+            "session_dir": sess.session_dir.to_string_lossy(),
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("세션 ID:         {}", sess.session_id);
+        println!("상태:            {}", status_str);
+        println!("노출 파일:       {} 개", files_exposed);
+        if !copies.is_empty() {
+            println!("복사 파일:       {} 개", copies.len());
+        }
+        println!("미커밋 변경:     {}", if uncommitted { "있음" } else { "없음" });
+        if ahead > 0 {
+            println!("base 대비 앞선 커밋: {} 개", ahead);
+        }
+        if behind > 0 {
+            println!("base 대비 뒤진 커밋: {} 개", behind);
+        }
+        if ahead == 0 && behind == 0 {
+            println!("base와 동기화:   최신");
+        }
+    }
+
+    Ok(())
+}
+
+pub fn diff(session_id: &str, json: bool) -> Result<()> {
+    let (git, _repo_name, sess) = get_active_session(session_id)?;
+
+    let diff_range = format!("{}..{}", sess.base_branch, sess.branch);
+    let stat = git.diff_range_stat(&diff_range)?;
+    let full_diff = git.diff_range(&diff_range)?;
+
+    if json {
+        let value = serde_json::json!({
+            "session_id": sess.session_id,
+            "base_branch": sess.base_branch,
+            "session_branch": sess.branch,
+            "stat": stat.trim(),
+            "diff": full_diff,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        if stat.trim().is_empty() {
+            println!("변경사항이 없습니다.");
+        } else {
+            println!("--- {} → {} ---", sess.base_branch, sess.branch);
+            println!("{stat}");
+            if !full_diff.trim().is_empty() {
+                println!("{full_diff}");
+            }
+        }
     }
 
     Ok(())
